@@ -50,10 +50,20 @@ By default HealthOS imports the installed `pro-ledin-ocr` package. Set
 
 ## Development
 
+Local dev resolves `pro-ledin-ocr` from a sibling `../ocr` checkout via
+`[tool.uv.sources]` in `pyproject.toml`:
+
 ```bash
-uv sync --extra dev
 uv run --extra dev pytest
 uv build
+```
+
+To test against the published `pro-ledin-ocr` from PyPI instead (as CI does),
+add `--no-sources`:
+
+```bash
+uv run --no-sources --extra dev pytest
+uv build --no-sources
 ```
 
 ## License

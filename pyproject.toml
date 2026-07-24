@@ -56,7 +56,8 @@ include = [
 testpaths = ["tests"]
 pythonpath = ["src"]
 
-# Local development: resolve the sibling ocr package from the checkout next to
-# this repo. Ignored on PyPI installs (which use the published pro-ledin-ocr).
+# Local development convenience: resolve the sibling ocr package from a ../ocr
+# checkout. CI and release use `uv --no-sources` so pro-ledin-ocr resolves from
+# PyPI instead; PyPI/pip installs ignore [tool.uv.sources] entirely.
 [tool.uv.sources]
 pro-ledin-ocr = { path = "../ocr", editable = true }
