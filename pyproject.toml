@@ -1,0 +1,62 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pro-ledin-healthos"
+version = "0.5.0"
+description = "Recognize a family medical archive into tracked Obsidian Markdown, delegating OCR to pro-ledin-ocr."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "mxl" }]
+keywords = ["ocr", "medical", "obsidian", "markdown", "healthos"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Text Processing :: Markup :: Markdown",
+]
+dependencies = [
+    "pro-ledin-ocr>=0.1.0",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+vision = ["pro-ledin-ocr[vision]>=0.1.0"]
+dev = ["pytest>=8.0", "PyYAML>=6.0"]
+
+[project.scripts]
+healthos = "pro.ledin.healthos.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/ledin-pro/healthos"
+Repository = "https://github.com/ledin-pro/healthos"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pro"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/pro",
+    "tests",
+    "evals",
+    "SKILL.md",
+    "README.md",
+    "LICENSE",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+# Local development: resolve the sibling ocr package from the checkout next to
+# this repo. Ignored on PyPI installs (which use the published pro-ledin-ocr).
+[tool.uv.sources]
+pro-ledin-ocr = { path = "../ocr", editable = true }
