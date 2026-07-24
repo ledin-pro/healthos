@@ -1,5 +1,7 @@
 # pro-ledin-healthos
 
+[![skills.sh](https://skills.sh/b/ledin-pro/healthos)](https://skills.sh/ledin-pro/healthos)
+
 Recognize an external family medical archive (PDFs, scans, photos) into tracked
 Obsidian Markdown that mirrors the source folder structure one-to-one. OCR is
 delegated to the [`pro-ledin-ocr`](https://github.com/ledin-pro/ocr) package,
