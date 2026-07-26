@@ -23,7 +23,7 @@ System binaries `poppler` and `tesseract` are required for the local OCR path.
 
 ## Configure
 
-Set the `AGENT_HEALTH_*` environment variables (see `SKILL.md` for the full
+Set the `AGENT_HEALTH_*` environment variables (see `skills/healthos/SKILL.md` for the full
 list):
 
 ```bash

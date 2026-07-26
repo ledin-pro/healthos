@@ -47,7 +47,7 @@ include = [
     "src/pro",
     "tests",
     "evals",
-    "SKILL.md",
+    "skills/healthos/SKILL.md",
     "README.md",
     "LICENSE",
 ]
