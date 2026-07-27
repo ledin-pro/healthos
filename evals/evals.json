@@ -3,14 +3,14 @@
   "evals": [
     {
       "id": 1,
-      "prompt": "Recognize an external folder of family medical PDFs and photos into Markdown, route documents by person, and keep source files outside the vault.",
-      "expected_output": "Agent loads the skill, checks AGENT_HEALTH_* configuration, runs recognition, and reports index/unassigned results without medical interpretation.",
+      "prompt": "Recognize an external folder of family medical PDFs and photos into Markdown, mirror the source structure one-to-one, and keep source files outside the vault.",
+      "expected_output": "Agent loads the skill, checks AGENT_HEALTH_* configuration, runs recognition, and reports mirrored document counts without medical interpretation.",
       "files": []
     },
     {
       "id": 2,
       "prompt": "Refresh the Markdown medical-document corpus after new scans were added. Do not send unchanged files through the OCR engine again.",
-      "expected_output": "Agent delegates OCR to ocr/scripts/ocr.py using AGENT_HEALTH_OCR_ENGINE, reuses source/profile cache, and preserves unchanged outputs.",
+      "expected_output": "Agent delegates OCR to the installed pro-ledin-ocr package using AGENT_HEALTH_OCR_ENGINE, reuses source/profile cache, and preserves unchanged outputs.",
       "files": []
     },
     {

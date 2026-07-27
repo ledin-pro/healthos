@@ -30,9 +30,10 @@ from types import ModuleType
 from typing import Any, Iterable
 
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 SUPPORTED_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png"}
-VISION_ENGINE = "vision-api"
+SUPPORTED_OCR_ENGINES = {"tesseract", "easyocr", "paddleocr", "vision"}
+VISION_ENGINE = "vision"
 BANNED_OPENERS = (
     "вот распознанный текст",
     "вот транскрипция",
@@ -176,12 +177,17 @@ def load_config() -> Config:
     validate_roots(sources, target, cache)
 
     engine = required_env("AGENT_HEALTH_OCR_ENGINE")
+    if engine not in SUPPORTED_OCR_ENGINES:
+        supported = ", ".join(sorted(SUPPORTED_OCR_ENGINES))
+        raise RecognitionError(
+            f"AGENT_HEALTH_OCR_ENGINE must be one of: {supported}"
+        )
 
     vision_api_url: str | None = None
     vision_api_key: str | None = None
     vision_model: str | None = None
     if engine == VISION_ENGINE:
-        vision_api_url = required_env("AGENT_HEALTH_VISION_API_URL")
+        vision_api_url = os.environ.get("AGENT_HEALTH_VISION_API_URL", "").strip() or None
         vision_api_key = required_env("AGENT_HEALTH_VISION_API_KEY")
         vision_model = required_env("AGENT_HEALTH_VISION_MODEL")
 
@@ -331,7 +337,7 @@ def run_ocr(config: Config, document: SourceDocument) -> str:
         vision_api_url=config.vision_api_url or "",
         vision_api_key=config.vision_api_key or "",
         vision_model=config.vision_model or "",
-        # Bounds the vision-api HTTP request via the openai SDK's own client
+        # Bounds the vision HTTP request via the openai SDK's own client
         # timeout. Local engines run in-process with no external kill switch
         # now that recognition is a library call rather than a subprocess.
         timeout=float(config.timeout),

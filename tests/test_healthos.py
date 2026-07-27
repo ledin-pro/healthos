@@ -205,6 +205,36 @@ def test_default_uses_installed_ocr_package(workspace, monkeypatch):
     assert MODULE.resolve_ocr_module(config) is ocr
 
 
+def test_run_ocr_uses_installed_ocr_05_api(workspace, monkeypatch):
+    source, _, _, _ = workspace
+    (source / "child.png").write_bytes(PNG_1X1)
+    monkeypatch.delenv("AGENT_HEALTH_OCR_SCRIPT", raising=False)
+    import pro.ledin.ocr as ocr
+
+    captured = {}
+
+    def recognize(path, options):
+        captured["path"] = path
+        captured["options"] = options
+        return [{
+            "n": 1,
+            "source": "tesseract",
+            "mean_conf": 90.0,
+            "flag": None,
+            "text": "recognized",
+            "words": [],
+        }]
+
+    monkeypatch.setattr(ocr, "recognize", recognize)
+    config = MODULE.load_config()
+    document = MODULE.scan_sources(config.sources)[0]
+    markdown = MODULE.run_ocr(config, document)
+
+    assert isinstance(captured["options"], ocr.RecognizeOptions)
+    assert captured["options"].engine == "tesseract"
+    assert "recognized" in markdown
+
+
 def test_override_ocr_script_still_loads_from_file(workspace):
     # With AGENT_HEALTH_OCR_SCRIPT set (fixture default), the override file is
     # loaded via importlib rather than the installed package.
@@ -275,10 +305,10 @@ def test_ocr_timeout_override_and_validation(workspace, monkeypatch):
         MODULE.load_config()
 
 
-def test_run_ocr_passes_vision_api_fields(workspace, monkeypatch):
+def test_run_ocr_passes_vision_fields(workspace, monkeypatch):
     source, _, _, log = workspace
     (source / "child.png").write_bytes(PNG_1X1)
-    monkeypatch.setenv("AGENT_HEALTH_OCR_ENGINE", "vision-api")
+    monkeypatch.setenv("AGENT_HEALTH_OCR_ENGINE", "vision")
     monkeypatch.setenv("AGENT_HEALTH_VISION_API_URL", "http://vision.test/v1")
     monkeypatch.setenv("AGENT_HEALTH_VISION_API_KEY", "secret-token")
     monkeypatch.setenv("AGENT_HEALTH_VISION_MODEL", "vision-model")
@@ -286,7 +316,7 @@ def test_run_ocr_passes_vision_api_fields(workspace, monkeypatch):
     document = MODULE.scan_sources(config.sources)[0]
     MODULE.run_ocr(config, document)
     path, engine, vision_url, vision_model = ocr_calls(log)[0].split("|")
-    assert engine == "vision-api"
+    assert engine == "vision"
     assert vision_url == "http://vision.test/v1"
     assert vision_model == "vision-model"
     assert "secret-token" not in config.profile_hash
@@ -295,18 +325,31 @@ def test_run_ocr_passes_vision_api_fields(workspace, monkeypatch):
 @pytest.mark.parametrize(
     "missing",
     [
-        "AGENT_HEALTH_VISION_API_URL",
         "AGENT_HEALTH_VISION_API_KEY",
         "AGENT_HEALTH_VISION_MODEL",
     ],
 )
-def test_vision_api_requires_all_config(workspace, monkeypatch, missing):
-    monkeypatch.setenv("AGENT_HEALTH_OCR_ENGINE", "vision-api")
+def test_vision_requires_all_config(workspace, monkeypatch, missing):
+    monkeypatch.setenv("AGENT_HEALTH_OCR_ENGINE", "vision")
     monkeypatch.setenv("AGENT_HEALTH_VISION_API_URL", "http://vision.test/v1")
     monkeypatch.setenv("AGENT_HEALTH_VISION_API_KEY", "secret-token")
     monkeypatch.setenv("AGENT_HEALTH_VISION_MODEL", "vision-model")
     monkeypatch.delenv(missing)
     with pytest.raises(MODULE.RecognitionError, match=missing):
+        MODULE.load_config()
+
+
+def test_vision_api_url_is_optional(workspace, monkeypatch):
+    monkeypatch.setenv("AGENT_HEALTH_OCR_ENGINE", "vision")
+    monkeypatch.setenv("AGENT_HEALTH_VISION_API_KEY", "secret-token")
+    monkeypatch.setenv("AGENT_HEALTH_VISION_MODEL", "vision-model")
+    monkeypatch.delenv("AGENT_HEALTH_VISION_API_URL", raising=False)
+    assert MODULE.load_config().vision_api_url is None
+
+
+def test_obsolete_vision_api_engine_is_rejected(workspace, monkeypatch):
+    monkeypatch.setenv("AGENT_HEALTH_OCR_ENGINE", "vision-api")
+    with pytest.raises(MODULE.RecognitionError, match="must be one of"):
         MODULE.load_config()
 
 

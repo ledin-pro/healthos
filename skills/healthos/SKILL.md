@@ -13,7 +13,7 @@ description: >
   and structure, delegates recognition to the ocr skill selected through
   AGENT_HEALTH_* environment variables, never interprets medical content, and
   keeps source documents outside the vault.
-compatibility: Python 3.10+, the pro-ledin-ocr package (installed as a dependency), openai (for vision-api), poppler, plus whichever OCR engine AGENT_HEALTH_OCR_ENGINE selects
+compatibility: Python 3.10+, the pro-ledin-ocr package (installed as a dependency), openai (for vision), poppler, plus whichever OCR engine AGENT_HEALTH_OCR_ENGINE selects
 ---
 
 # HealthOS
@@ -33,7 +33,9 @@ is a separate future phase; this command only recognizes and mirrors.
 
 ```bash
 pip install pro-ledin-healthos            # pulls in pro-ledin-ocr
-pip install "pro-ledin-healthos[vision]"  # + OpenAI-compatible vision-api engine
+pip install "pro-ledin-healthos[vision]"  # + OpenAI-compatible vision engine
+pip install "pro-ledin-healthos[easyocr]" # + EasyOCR
+pip install "pro-ledin-healthos[paddle]"  # + PaddleOCR
 ```
 
 Installs the `healthos` console script. System binaries `poppler` and
@@ -71,6 +73,9 @@ ask before running.
 - Keep source PDFs/images and raw OCR output outside Git.
 - Write recognized Markdown only under configured `AGENT_HEALTH_TARGET_DIR`.
 - Mirror the source folder structure one-to-one; do not reorganize or route.
+- Before using `vision`, obtain explicit user approval to send medical document
+  images to configured external endpoint. Confirm endpoint access, retention,
+  training, and deletion policies are acceptable for protected health information.
 
 ## Required Environment
 
@@ -78,7 +83,7 @@ ask before running.
 AGENT_HEALTH_SOURCE_DIR=/absolute/path/to/source
 AGENT_HEALTH_TARGET_DIR=/absolute/path/to/vault/03-areas/health
 AGENT_HEALTH_CACHE_DIR=~/Library/Caches/healthos
-AGENT_HEALTH_OCR_ENGINE=vision-api
+AGENT_HEALTH_OCR_ENGINE=vision
 ```
 
 `AGENT_HEALTH_SOURCE_DIR` may list several source directories separated by `:`
@@ -88,12 +93,12 @@ prepended. When distinct documents from different sources collide on the same
 relative path, the second gets a short content-hash filename prefix.
 
 `AGENT_HEALTH_OCR_ENGINE` maps to the ocr package's `RecognizeOptions.engine`
-(for example `tesseract`, `easyocr`, `paddleocr`, or `vision-api`).
+(for example `tesseract`, `easyocr`, `paddleocr`, or `vision`).
 
-When `AGENT_HEALTH_OCR_ENGINE=vision-api`, also set:
+When `AGENT_HEALTH_OCR_ENGINE=vision`, also set:
 
 ```text
-AGENT_HEALTH_VISION_API_URL=http://127.0.0.1:1234/v1
+AGENT_HEALTH_VISION_API_URL=http://127.0.0.1:1234/v1  # optional; empty uses OpenAI
 AGENT_HEALTH_VISION_API_KEY=token
 AGENT_HEALTH_VISION_MODEL=model-name
 ```
@@ -101,11 +106,14 @@ AGENT_HEALTH_VISION_MODEL=model-name
 These map to `RecognizeOptions.vision_api_url`, `.vision_api_key`, and
 `.vision_model`.
 
+Migration from HealthOS 0.5: replace `AGENT_HEALTH_OCR_ENGINE=vision-api` with
+`AGENT_HEALTH_OCR_ENGINE=vision`; old value is rejected.
+
 Optional overrides:
 
 - `AGENT_HEALTH_OCR_TIMEOUT_SECONDS` — per-document OCR timeout (default `600`).
   Since the ocr package is called in-process rather than as a subprocess, this
-  only bounds the `vision-api` engine's HTTP request (via the openai SDK's own
+  only bounds the `vision` engine's HTTP request (via the openai SDK's own
   client timeout); local engines (tesseract/easyocr/paddleocr) have no
   external kill switch and run to completion.
 - `AGENT_HEALTH_OCR_SCRIPT` — escape hatch to use an alternative `ocr.py`-shaped
