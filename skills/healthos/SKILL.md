@@ -5,7 +5,7 @@ description: >
   source folder structure one-to-one into a Git-friendly Obsidian
   corpus. Always use this skill whenever the user types the `$healthos` sigil,
   optionally followed by a command such as `$healthos index` or
-  `$healthos index --check` — treat everything after `$healthos` as the command
+  `$healthos check` — treat everything after `$healthos` as the command
   and flags to pass to the `healthos` command. Also use whenever the user wants to
   OCR, import, refresh, reindex, or organize a folder of personal or family
   medical records, especially mixed text PDFs, scanned PDFs, JPGs, JPEGs, or
@@ -50,7 +50,8 @@ command line for the `healthos` command:
 |---|---|
 | `$healthos` | `healthos index` |
 | `$healthos index` | `healthos index` |
-| `$healthos index --check` | `healthos index --check` |
+| `$healthos check` | `healthos check` |
+| `$healthos prune --dry-run` | `healthos prune --dry-run` |
 
 Routing rules:
 
@@ -63,8 +64,8 @@ Routing rules:
    Do not interpret or diagnose medical content. If the run stopped on a
    recognition error, report the stderr message verbatim.
 
-`index` is the only command today; treat an unknown command as a user typo and
-ask before running.
+Supported commands are `index`, `check`, and `prune`. Treat an unknown command
+as a user typo and ask before running.
 
 ## Boundaries
 
@@ -121,6 +122,8 @@ Optional overrides:
   `pro.ledin.ocr` package. The file must define `RecognizeOptions`,
   `recognize()`, `to_markdown()`, and `OcrError` with the same names/shapes.
   By default (unset) HealthOS imports the installed `pro-ledin-ocr` package.
+- `AGENT_HEALTH_CACHE_IGNORE_PROFILE` — comma-separated profile fields excluded
+  from cache hashing. Default: `healthos_version`. Unknown fields are rejected.
 
 `AGENT_HEALTH_CACHE_DIR` may live inside `AGENT_HEALTH_TARGET_DIR` (e.g.
 `03-areas/health/.healthos-cache`). The cache holds raw OCR output, so keep it
@@ -143,7 +146,32 @@ healthos index
 3. Run a non-writing consistency check when needed:
 
 ```bash
-healthos index --check
+healthos check
+```
+
+Preview index or cleanup actions without OCR or writes:
+
+```bash
+healthos index --dry-run
+healthos prune --dry-run
+```
+
+Refresh OCR and overwrite output are separate permissions:
+
+```bash
+healthos index --force-ocr
+healthos index --force-overwrite
+healthos index --force-ocr --force-overwrite
+```
+
+`--force-ocr` refreshes cached recognition only when output can be replaced
+safely. `--force-overwrite` permits replacing an existing output. Use both to
+re-recognize a file whose Markdown was manually changed.
+
+Process one source and ask whether cached OCR should be refreshed:
+
+```bash
+healthos index --single-file path/inside/source.pdf
 ```
 
 `index` is the default command, so bare `healthos` behaves
@@ -165,6 +193,10 @@ recognition status in frontmatter, followed by the OCR Markdown body. If two
 source files in the same folder share a stem (e.g. `a.pdf` and `a.jpg`), the
 second gets a short source-hash prefix to avoid collision.
 
+HealthOS stores `<cache>/manifest.json` to associate source, cache response, and
+generated output. Files under the target that are absent from this manifest are
+treated as manual additions and are never removed by `prune`.
+
 ## Failure Handling
 
 - Missing or invalid environment: stop before processing.
@@ -172,7 +204,13 @@ second gets a short source-hash prefix to avoid collision.
 - `ocr.recognize()` failure (`OcrError` or otherwise) or empty output: print
   the error to stderr and stop immediately — no partial output is written for
   that run.
-- Cache hit: do not re-run `ocr.recognize()`.
+- Cache hit: skip OCR and preserve existing output. If output differs from the
+  cached rendering, report conflict and preserve the user-edited file.
+- Cache miss with existing output: preserve it and report conflict unless
+  `--force-overwrite` is provided.
+- `check` reports source hash drift, missing/corrupt cache, missing/modified
+  outputs, stale profiles, manifest path/ownership issues, and manual additions.
+- `prune` removes only orphan cache entries and manifest-owned stale outputs.
 - Unknown medical content: transcribe it; do not interpret it.
 
 ## Verification

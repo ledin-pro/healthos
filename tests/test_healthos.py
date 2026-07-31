@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import textwrap
@@ -147,7 +148,7 @@ def test_mirrors_source_and_reuses_cache(workspace):
     assert MODULE.main([]) == 0
     assert output.read_bytes() == before
     assert len(ocr_calls(log)) == 1
-    assert MODULE.main(["--check"]) == 0
+    assert MODULE.main(["check"]) == 0
 
 
 def test_mirrors_nested_source_structure(workspace):
@@ -201,7 +202,9 @@ def test_default_uses_installed_ocr_package(workspace, monkeypatch):
     assert config.ocr_script is None
     import pro.ledin.ocr as ocr
 
-    assert config.ocr_version == f"pro.ledin.ocr {ocr.__version__}"
+    assert config.profile["healthos_version"] == MODULE.VERSION
+    assert "ocr" not in config.profile
+    assert "script_version" not in config.profile
     assert MODULE.resolve_ocr_module(config) is ocr
 
 
@@ -458,7 +461,7 @@ def test_multiple_source_dirs_mirror_contents_flat(tmp_path, monkeypatch):
     assert "report.md" in outputs
     assert any(name != "report.md" and name.endswith("report.md") for name in outputs)
     assert len(outputs) == 2
-    assert MODULE.main(["index", "--check"]) == 0
+    assert MODULE.main(["check"]) == 0
 
 
 def test_multiple_source_dirs_dedupe_identical_content(tmp_path, monkeypatch):
@@ -489,4 +492,283 @@ def test_multiple_source_dirs_dedupe_identical_content(tmp_path, monkeypatch):
     assert MODULE.main(["index"]) == 0
     outputs = sorted(p.name for p in target.glob("*.md"))
     assert outputs == ["report.md"]
-    assert MODULE.main(["index", "--check"]) == 0
+    assert MODULE.main(["check"]) == 0
+
+
+def test_profile_ignores_healthos_version_by_default(workspace, monkeypatch):
+    first = MODULE.load_config()
+    monkeypatch.setattr(MODULE, "VERSION", "99.0.0")
+    second = MODULE.load_config()
+    assert first.profile_hash == second.profile_hash
+    assert second.profile["healthos_version"] == "99.0.0"
+    assert second.profile_ignored == ("healthos_version",)
+
+
+def test_profile_ignore_override_and_validation(workspace, monkeypatch):
+    config = MODULE.load_config(ignore_profile="vision_model,healthos_version")
+    assert config.profile_ignored == ("healthos_version", "vision_model")
+    monkeypatch.setenv("AGENT_HEALTH_CACHE_IGNORE_PROFILE", "missing")
+    with pytest.raises(MODULE.RecognitionError, match="Unknown profile fields"):
+        MODULE.load_config()
+
+
+def test_cache_hit_preserves_manual_output(workspace, capsys):
+    source, target, _, log = workspace
+    (source / "child.png").write_bytes(PNG_1X1)
+    assert MODULE.main(["index"]) == 0
+    output = target / "child.md"
+    output.write_text(output.read_text(encoding="utf-8") + "\nmanual note\n", encoding="utf-8")
+
+    assert MODULE.main(["index"]) == 1
+    assert "manual note" in output.read_text(encoding="utf-8")
+    assert len(ocr_calls(log)) == 1
+    assert "Conflict: preserving existing output" in capsys.readouterr().err
+
+
+def test_force_ocr_does_not_overwrite_manual_output(workspace):
+    source, target, _, log = workspace
+    (source / "child.png").write_bytes(PNG_1X1)
+    assert MODULE.main(["index"]) == 0
+    output = target / "child.md"
+    output.write_text("manual replacement\n", encoding="utf-8")
+
+    assert MODULE.main(["index", "--force-ocr"]) == 1
+    assert output.read_text(encoding="utf-8") == "manual replacement\n"
+    assert len(ocr_calls(log)) == 1
+
+
+def test_force_overwrite_restores_cache_without_ocr(workspace):
+    source, target, _, log = workspace
+    (source / "child.png").write_bytes(PNG_1X1)
+    assert MODULE.main(["index"]) == 0
+    output = target / "child.md"
+    original = output.read_text(encoding="utf-8")
+    output.write_text("manual replacement\n", encoding="utf-8")
+
+    assert MODULE.main(["index", "--force-overwrite"]) == 0
+    assert output.read_text(encoding="utf-8") == original
+    assert len(ocr_calls(log)) == 1
+
+
+def test_both_force_flags_reocr_and_overwrite(workspace):
+    source, target, _, log = workspace
+    (source / "child.png").write_bytes(PNG_1X1)
+    assert MODULE.main(["index"]) == 0
+    output = target / "child.md"
+    output.write_text("manual replacement\n", encoding="utf-8")
+
+    assert MODULE.main(["index", "--force-ocr", "--force-overwrite"]) == 0
+    assert "manual replacement" not in output.read_text(encoding="utf-8")
+    assert len(ocr_calls(log)) == 2
+
+
+def test_cache_miss_existing_output_requires_force_overwrite(workspace):
+    source, target, _, log = workspace
+    (source / "child.png").write_bytes(PNG_1X1)
+    output = target / "child.md"
+    output.write_text("manual\n", encoding="utf-8")
+
+    assert MODULE.main(["index"]) == 1
+    assert output.read_text(encoding="utf-8") == "manual\n"
+    assert ocr_calls(log) == []
+
+    assert MODULE.main(["index", "--force-overwrite"]) == 0
+    assert "manual" not in output.read_text(encoding="utf-8")
+    assert len(ocr_calls(log)) == 1
+
+
+def test_missing_output_is_restored_from_cache(workspace):
+    source, target, _, log = workspace
+    (source / "child.png").write_bytes(PNG_1X1)
+    assert MODULE.main(["index"]) == 0
+    output = target / "child.md"
+    original = output.read_text(encoding="utf-8")
+    output.unlink()
+
+    assert MODULE.main(["index"]) == 0
+    assert output.read_text(encoding="utf-8") == original
+    assert len(ocr_calls(log)) == 1
+
+
+def test_index_dry_run_performs_no_ocr_or_writes(workspace, capsys):
+    source, target, cache, log = workspace
+    (source / "child.png").write_bytes(PNG_1X1)
+    assert MODULE.main(["index", "--dry-run"]) == 0
+    assert not (target / "child.md").exists()
+    assert not cache.exists()
+    assert ocr_calls(log) == []
+    assert "Index plan (dry-run):" in capsys.readouterr().out
+
+
+def test_single_file_cached_prompt_can_reocr(workspace, monkeypatch):
+    source, _, _, log = workspace
+    (source / "child.png").write_bytes(PNG_1X1)
+    assert MODULE.main(["index"]) == 0
+
+    class InteractiveInput:
+        @staticmethod
+        def isatty():
+            return True
+
+    monkeypatch.setattr(MODULE.sys, "stdin", InteractiveInput())
+    monkeypatch.setattr("builtins.input", lambda prompt: "y")
+    assert MODULE.main(["index", "--single-file", "child.png"]) == 0
+    assert len(ocr_calls(log)) == 2
+
+
+def test_check_reports_modified_output_as_warning(workspace, capsys):
+    source, target, _, _ = workspace
+    (source / "child.png").write_bytes(PNG_1X1)
+    assert MODULE.main(["index"]) == 0
+    output = target / "child.md"
+    output.write_text(output.read_text(encoding="utf-8") + "manual\n", encoding="utf-8")
+
+    assert MODULE.main(["check"]) == 0
+    captured = capsys.readouterr().out
+    assert "output modified" in captured
+    assert "warnings: 1" in captured
+
+
+def test_check_reports_source_hash_change(workspace, capsys):
+    source, _, _, _ = workspace
+    source_file = source / "child.png"
+    source_file.write_bytes(PNG_1X1)
+    assert MODULE.main(["index"]) == 0
+    source_file.write_bytes(PNG_1X1 + b"changed")
+
+    assert MODULE.main(["check"]) == 1
+    assert "source hash changed" in capsys.readouterr().out
+
+
+def test_prune_removes_orphans_and_preserves_manual_output(workspace, capsys):
+    source, target, cache, _ = workspace
+    source_file = source / "child.png"
+    source_file.write_bytes(PNG_1X1)
+    assert MODULE.main(["index"]) == 0
+    generated = target / "child.md"
+    manual = target / "notes.md"
+    manual.write_text("manual\n", encoding="utf-8")
+    source_file.unlink()
+
+    assert MODULE.main(["prune", "--dry-run"]) == 0
+    assert generated.exists()
+    assert any((cache / "responses").glob("*/*.json"))
+    assert "Prune report (dry-run):" in capsys.readouterr().out
+
+    assert MODULE.main(["prune"]) == 0
+    assert not generated.exists()
+    assert manual.exists()
+    assert not any((cache / "responses").glob("*/*.json"))
+
+
+def test_prune_preserves_modified_orphan_output(workspace):
+    source, target, _, _ = workspace
+    source_file = source / "child.png"
+    source_file.write_bytes(PNG_1X1)
+    assert MODULE.main(["index"]) == 0
+    generated = target / "child.md"
+    generated.write_text(generated.read_text(encoding="utf-8") + "manual\n", encoding="utf-8")
+    source_file.unlink()
+
+    assert MODULE.main(["prune"]) == 0
+    assert generated.exists()
+    assert "manual" in generated.read_text(encoding="utf-8")
+
+
+def test_inspection_disambiguates_case_only_output_names(workspace):
+    source, _, _, _ = workspace
+    first_path = source / "Report.png"
+    second_path = source / "report.jpg"
+    documents = [
+        MODULE.SourceDocument(first_path, "Report.png", "a" * 64, 1, 1),
+        MODULE.SourceDocument(second_path, "report.jpg", "b" * 64, 1, 1),
+    ]
+    inspection = MODULE.inspect_state(MODULE.load_config(), documents)
+    names = [item.output_path.name for item in inspection.documents]
+    assert len({name.casefold() for name in names}) == 2
+
+
+def test_corrupt_manifest_blocks_index(workspace):
+    source, target, cache, _ = workspace
+    (source / "child.png").write_bytes(PNG_1X1)
+    assert MODULE.main(["index"]) == 0
+    output = target / "child.md"
+    before = output.read_bytes()
+    (cache / "manifest.json").write_text("not json", encoding="utf-8")
+
+    assert MODULE.main(["index"]) == 2
+    assert output.read_bytes() == before
+
+
+def test_corrupt_cache_dry_run_fails_and_force_ocr_repairs(workspace):
+    source, _, cache, log = workspace
+    (source / "child.png").write_bytes(PNG_1X1)
+    assert MODULE.main(["index"]) == 0
+    cache_file = next((cache / "responses").glob("*/*.json"))
+    cache_file.write_text("not json", encoding="utf-8")
+
+    assert MODULE.main(["index", "--dry-run"]) == 1
+    assert MODULE.main(["index", "--force-ocr"]) == 0
+    assert len(ocr_calls(log)) == 2
+    assert "markdown" in cache_file.read_text(encoding="utf-8")
+
+
+def test_profile_change_replaces_superseded_manifest_entry(workspace, monkeypatch):
+    source, _, cache, _ = workspace
+    (source / "child.png").write_bytes(PNG_1X1)
+    assert MODULE.main(["index"]) == 0
+    old_cache = next((cache / "responses").glob("*/*.json"))
+    monkeypatch.setenv("AGENT_HEALTH_OCR_ENGINE", "easyocr")
+
+    assert MODULE.main(["index", "--force-overwrite"]) == 0
+    assert not old_cache.exists()
+    manifest = yaml.safe_load((cache / "manifest.json").read_text(encoding="utf-8"))
+    assert len(manifest["entries"]) == 1
+    assert MODULE.main(["check"]) == 0
+
+
+def test_manifest_rejects_wrong_value_types(workspace):
+    source, _, cache, _ = workspace
+    (source / "child.png").write_bytes(PNG_1X1)
+    assert MODULE.main(["index"]) == 0
+    manifest = yaml.safe_load((cache / "manifest.json").read_text(encoding="utf-8"))
+    manifest["entries"][0]["output_path"] = None
+    (cache / "manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+    assert MODULE.main(["index"]) == 2
+
+
+def test_conflict_stops_before_later_ocr(workspace):
+    source, target, _, log = workspace
+    (source / "a.png").write_bytes(PNG_1X1)
+    (source / "b.png").write_bytes(PNG_1X1 + b"b")
+    (target / "a.md").write_text("manual\n", encoding="utf-8")
+
+    assert MODULE.main(["index"]) == 1
+    assert ocr_calls(log) == []
+    assert not (target / "b.md").exists()
+
+
+def test_superseded_cache_deletion_waits_for_success(workspace, monkeypatch):
+    source, _, cache, _ = workspace
+    (source / "a.png").write_bytes(PNG_1X1)
+    (source / "b.png").write_bytes(PNG_1X1 + b"b")
+    assert MODULE.main(["index"]) == 0
+    old_cache_files = sorted((cache / "responses").glob("*/*.json"))
+    old_manifest = (cache / "manifest.json").read_bytes()
+
+    partial_ocr = source.parent / "partial_ocr.py"
+    partial_ocr.write_text(
+        FAKE_OCR.replace(
+            "name = os.path.basename(str(path)).lower()",
+            'name = os.path.basename(str(path)).lower()\n        if name == "b.png":\n            raise OcrError("second failed")',
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGENT_HEALTH_OCR_SCRIPT", str(partial_ocr))
+    monkeypatch.setenv("AGENT_HEALTH_OCR_ENGINE", "easyocr")
+
+    assert MODULE.main(["index", "--force-ocr", "--force-overwrite"]) == 1
+    assert all(path.exists() for path in old_cache_files)
+    assert (cache / "manifest.json").read_bytes() == old_manifest
