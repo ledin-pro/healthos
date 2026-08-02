@@ -28,7 +28,7 @@ from urllib.parse import urlparse
 
 
 VERSION = "0.7.1"
-OCR_OUTPUT_SCHEMA_VERSION = 2
+OCR_OUTPUT_SCHEMA_VERSION = 3
 CACHE_RESPONSE_VERSION = 2
 SUPPORTED_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png"}
 SUPPORTED_OCR_ENGINES = {
@@ -690,6 +690,17 @@ def resolve_ocr_module() -> Any:
     return ocr
 
 
+# Issues that are recorded for transparency but do not, by themselves, mean the
+# recognition needs human review. `text_layer_rejected` means HealthOS correctly
+# bypassed an unreadable embedded text layer and ran OCR instead.
+INFORMATIONAL_ISSUES = frozenset({"text_layer_rejected"})
+
+
+def blocking_issues(issues: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    """Issues that should flip recognition status to ``failed``."""
+    return tuple(issue for issue in issues if issue not in INFORMATIONAL_ISSUES)
+
+
 def normalized_ocr_issues(pages: list[dict[str, Any]]) -> tuple[str, ...]:
     issues: list[str] = []
     for page in pages:
@@ -1048,7 +1059,7 @@ def inspect_state(config: Config, documents: list[SourceDocument]) -> Inspection
                     config,
                     document,
                     cached_markdown,
-                    "failed" if cached_issues else "recognized",
+                    "failed" if blocking_issues(cached_issues) else "recognized",
                     list(cached_issues),
                     recognized_at,
                 )
@@ -1243,7 +1254,7 @@ def process(
                     config,
                     item.document,
                     result.markdown,
-                    "failed" if result.issues else "recognized",
+                    "failed" if blocking_issues(result.issues) else "recognized",
                     list(result.issues),
                     recognized_at,
                 )

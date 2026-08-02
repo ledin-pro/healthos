@@ -617,6 +617,34 @@ def test_unstructured_table_issue_is_not_silently_clean(workspace, monkeypatch):
     assert '"table_like_unstructured"' in output
 
 
+def test_text_layer_rejected_issue_surfaces_without_failure(workspace, monkeypatch):
+    source, target, cache, _ = workspace
+    (source / "labs.png").write_bytes(PNG_1X1)
+    import pro.ledin.ocr as ocr
+
+    def recognize(path, options):
+        return [{
+            "n": 1,
+            "source": "vision",
+            "mean_conf": None,
+            "flag": None,
+            "text": "Гемоглобин 124 г/л",
+            "markdown": "Гемоглобин 124 г/л",
+            "issues": ["text_layer_rejected"],
+            "words": [],
+        }]
+
+    monkeypatch.setattr(ocr, "recognize", recognize)
+    monkeypatch.setattr(ocr, "to_markdown", REAL_TO_MARKDOWN)
+    assert MODULE.main(["index"]) == 0
+    output = (target / "labs.md").read_text(encoding="utf-8")
+    assert 'status: "recognized"' in output
+    assert '"text_layer_rejected"' in output
+    response_path = next((cache / "responses").glob("*/*.json"))
+    response = json.loads(response_path.read_text(encoding="utf-8"))
+    assert "text_layer_rejected" in response["issues"]
+
+
 def test_obsolete_vision_api_engine_is_rejected(workspace, monkeypatch):
     monkeypatch.setenv("AGENT_HEALTH_OCR_ENGINE", "vision-api")
     with pytest.raises(MODULE.RecognitionError, match="must be one of"):

@@ -295,6 +295,14 @@ recognition status in frontmatter, followed by the OCR Markdown body. If two
 source files in the same folder share a stem (e.g. `a.pdf` and `a.jpg`), the
 second gets a short source-hash prefix to avoid collision.
 
+When a PDF ships a dense but unreadable embedded text layer (fonts without a
+`ToUnicode` map, yielding glyph soup), the OCR probe rejects that layer and runs
+the selected engine on rendered pages instead. The output carries a
+`text_layer_rejected` entry under `issues` for transparency; this is
+informational and does not set `status: failed`. This routing changed the OCR
+schema version, so previously cached responses for such files are invalidated
+automatically and re-recognized on the next run — no `--force-ocr` needed.
+
 HealthOS stores `<cache>/manifest.json` to associate source, cache response, and
 generated output. Files under the target that are absent from this manifest are
 treated as manual additions and are never removed by `prune`.
