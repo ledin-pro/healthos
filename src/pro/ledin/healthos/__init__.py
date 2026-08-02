@@ -1,7 +1,7 @@
 """pro.ledin.healthos — recognize family medical documents into tracked Markdown.
 
 Delegates recognition to the installed `pro-ledin-ocr` package. CLI entry point:
-the ``healthos`` console script (``healthos index`` / ``check`` / ``prune``).
+the ``healthos`` console script (``healthos doctor`` / ``index`` / ``check`` / ``prune``).
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from .core import (
     load_config,
     main,
     process,
+    run_preflight,
     run_ocr,
 )
 
@@ -28,5 +29,6 @@ __all__ = [
     "load_config",
     "main",
     "process",
+    "run_preflight",
     "run_ocr",
 ]

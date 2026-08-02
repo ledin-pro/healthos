@@ -1,14 +1,19 @@
 import json
 import os
-import sys
-import textwrap
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 import yaml
 
+from pro.ledin import ocr as OCR
 
 from pro.ledin.healthos import core as MODULE
+
+
+REAL_PROBE_ENGINE_REQUIREMENTS = OCR.probe_engine_requirements
+REAL_PROBE_PDF_REQUIREMENTS = OCR.probe_pdf_requirements
+REAL_TO_MARKDOWN = OCR.to_markdown
 
 
 PNG_1X1 = bytes.fromhex(
@@ -16,88 +21,68 @@ PNG_1X1 = bytes.fromhex(
     "0000000d49444154789c6360000000020001e221bc330000000049454e44ae426082"
 )
 
-FAKE_OCR = textwrap.dedent(
-    '''\
-    # Minimal stand-in for ocr.py's library API: RecognizeOptions, recognize(),
-    # to_markdown(), OcrError. healthos.py imports this file the same way it
-    # imports the real ocr.py (via importlib, not a subprocess).
-    #
-    # `from __future__ import annotations` matches real ocr.py and matters:
-    # it turns dataclass field annotations into strings, which Python 3.14's
-    # dataclass machinery resolves via sys.modules[cls.__module__] during
-    # class creation — this is what load_ocr_module() must register before
-    # exec_module(), or class creation crashes with AttributeError on None.
-    from __future__ import annotations
-
-    import os
-    from dataclasses import dataclass
+@dataclass
+class FakeRecognizeOptions:
+    engine: str = "tesseract"
+    vision_api_url: str = ""
+    vision_api_key: str = ""
+    vision_model: str = ""
+    paddle_vl_server_url: str = ""
+    paddle_vl_model: str = ""
+    timeout: float | None = None
+    verbose: bool = False
 
 
-    class OcrError(Exception):
-        def __init__(self, message, code=2):
-            super().__init__(message)
-            self.code = code
+def fake_recognize(path, options=None):
+    options = options or FakeRecognizeOptions()
+    log = os.environ.get("FAKE_OCR_LOG")
+    if log:
+        with open(log, "a", encoding="utf-8") as handle:
+            handle.write(
+                "|".join([str(path), options.engine, options.vision_api_url, options.vision_model])
+                + "\n"
+            )
+    name = os.path.basename(str(path)).lower()
+    if "child" in name:
+        text = "ALEX EXAMPLE 02.03.2020\n\n| Test | Result |\n| --- | --- |\n| HGB | 120 |"
+    elif "adult" in name:
+        text = "MORGAN EXAMPLE 01.01.1990"
+    elif "stranger" in name:
+        text = "UNLISTED PERSON 05.05.1980"
+    else:
+        text = "text without a name"
+    return [{"n": 1, "source": "fake", "mean_conf": 100.0, "flag": None, "text": text, "words": []}]
 
 
-    @dataclass
-    class RecognizeOptions:
-        engine: str = "auto"
-        vision_api_url: str = ""
-        vision_api_key: str = ""
-        vision_model: str = ""
-        timeout: float | None = None
-        verbose: bool = False
+def fake_to_markdown(pages, filename):
+    parts = [f"# {filename}", ""]
+    for page in pages:
+        body = page.get("markdown") or page.get("text", "")
+        parts.extend(["## Page " + str(page.get("n")), "", body.strip(), ""])
+    return "\n".join(parts)
 
 
-    def recognize(path, options=None):
-        options = options or RecognizeOptions()
-        log = os.environ.get("FAKE_OCR_LOG")
-        if log:
-            with open(log, "a", encoding="utf-8") as handle:
-                handle.write(
-                    "|".join([str(path), options.engine, options.vision_api_url, options.vision_model])
-                    + "\\n"
-                )
-        name = os.path.basename(str(path)).lower()
-        if "child" in name:
-            text = "ALEX EXAMPLE 02.03.2020\\n\\n| Test | Result |\\n| --- | --- |\\n| HGB | 120 |"
-        elif "adult" in name:
-            text = "MORGAN EXAMPLE 01.01.1990"
-        elif "stranger" in name:
-            text = "UNLISTED PERSON 05.05.1980"
-        else:
-            text = "text without a name"
-        return [{"n": 1, "source": "fake", "mean_conf": 100.0, "flag": None, "text": text, "words": []}]
+@pytest.fixture(autouse=True)
+def fake_installed_ocr(monkeypatch: pytest.MonkeyPatch):
+    import pro.ledin.ocr as ocr
 
-
-    def to_markdown(pages, filename):
-        parts = [f"# {filename}", ""]
-        for page in pages:
-            parts.append("## Page " + str(page.get("n")))
-            parts.append("")
-            parts.append(page.get("text", "").strip())
-            parts.append("")
-        return "\\n".join(parts)
-    '''
-)
-
-FAILING_OCR = textwrap.dedent(
-    '''\
-    class OcrError(Exception):
-        def __init__(self, message, code=2):
-            super().__init__(message)
-            self.code = code
-
-
-    class RecognizeOptions:
-        def __init__(self, **kwargs):
-            pass
-
-
-    def recognize(path, options=None):
-        raise OcrError("boom")
-    '''
-)
+    monkeypatch.setattr(ocr, "RecognizeOptions", FakeRecognizeOptions)
+    monkeypatch.setattr(ocr, "recognize", fake_recognize)
+    monkeypatch.setattr(ocr, "to_markdown", fake_to_markdown)
+    # Stub the probes so the suite does not depend on locally installed OCR
+    # engines or Poppler, but keep the real `ok` code from the OCR contract.
+    monkeypatch.setattr(
+        ocr,
+        "probe_engine_requirements",
+        lambda engine, **kwargs: ocr.RequirementResult(
+            engine=engine, available=True, code="ok"
+        ),
+    )
+    monkeypatch.setattr(
+        ocr,
+        "probe_pdf_requirements",
+        lambda **kwargs: ocr.RequirementResult(engine="pdf", available=True, code="ok"),
+    )
 
 
 @pytest.fixture
@@ -107,8 +92,6 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     cache = tmp_path / "cache"
     source.mkdir()
     target.mkdir()
-    ocr_script = tmp_path / "fake_ocr.py"
-    ocr_script.write_text(FAKE_OCR, encoding="utf-8")
     ocr_log = tmp_path / "ocr_calls.log"
 
     env = {
@@ -116,7 +99,6 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "AGENT_HEALTH_TARGET_DIR": str(target),
         "AGENT_HEALTH_CACHE_DIR": str(cache),
         "AGENT_HEALTH_OCR_ENGINE": "tesseract",
-        "AGENT_HEALTH_OCR_SCRIPT": str(ocr_script),
         "AGENT_HEALTH_OCR_TIMEOUT_SECONDS": "30",
         "FAKE_OCR_LOG": str(ocr_log),
     }
@@ -186,32 +168,233 @@ def test_run_ocr_passes_engine_to_recognize_options(workspace):
     (source / "child.png").write_bytes(PNG_1X1)
     config = MODULE.load_config()
     document = MODULE.scan_sources(config.sources)[0]
-    markdown = MODULE.run_ocr(config, document)
-    assert "| HGB | 120 |" in markdown
+    result = MODULE.run_ocr(config, document)
+    assert "| HGB | 120 |" in result.markdown
     path, engine, vision_url, vision_model = ocr_calls(log)[0].split("|")
     assert engine == "tesseract"
     assert vision_url == ""
     assert vision_model == ""
 
 
-def test_default_uses_installed_ocr_package(workspace, monkeypatch):
-    # Without AGENT_HEALTH_OCR_SCRIPT, config.ocr_script is None and healthos
-    # resolves the installed `pro.ledin.ocr` package via a plain import.
-    monkeypatch.delenv("AGENT_HEALTH_OCR_SCRIPT", raising=False)
+def test_run_ocr_enables_live_verbose_output(workspace, monkeypatch):
+    source, _, _, _ = workspace
+    (source / "child.png").write_bytes(PNG_1X1)
+    import pro.ledin.ocr as ocr
+
+    captured = {}
+
+    def recognize(path, options):
+        captured["verbose"] = options.verbose
+        return fake_recognize(path, options)
+
+    monkeypatch.setattr(ocr, "recognize", recognize)
     config = MODULE.load_config()
-    assert config.ocr_script is None
+    MODULE.run_ocr(config, MODULE.scan_sources(config.sources)[0])
+    assert captured["verbose"] is True
+
+
+def test_quiet_suppresses_ocr_verbose_output(workspace, monkeypatch):
+    source, _, _, _ = workspace
+    (source / "child.png").write_bytes(PNG_1X1)
+    import pro.ledin.ocr as ocr
+
+    captured = {}
+
+    def recognize(path, options):
+        captured["verbose"] = options.verbose
+        return fake_recognize(path, options)
+
+    monkeypatch.setattr(ocr, "recognize", recognize)
+    assert MODULE.main(["index", "--quiet"]) == 0
+    assert captured["verbose"] is False
+
+
+def test_default_uses_installed_ocr_package(workspace, monkeypatch):
+    config = MODULE.load_config()
     import pro.ledin.ocr as ocr
 
     assert config.profile["healthos_version"] == MODULE.VERSION
     assert "ocr" not in config.profile
     assert "script_version" not in config.profile
-    assert MODULE.resolve_ocr_module(config) is ocr
+    assert MODULE.resolve_ocr_module() is ocr
+
+
+def test_doctor_reports_ready_configuration(workspace, capsys):
+    assert MODULE.main(["doctor"]) == 0
+    captured = capsys.readouterr()
+    assert "HealthOS doctor: ready" in captured.out
+    assert "OCR engine: tesseract" in captured.out
+    assert "OCR package: pro-ledin-ocr" in captured.out
+    assert "Python:" in captured.out
+
+
+def test_doctor_reports_all_missing_environment_variables(workspace, monkeypatch, capsys):
+    names = [
+        "AGENT_HEALTH_SOURCE_DIR",
+        "AGENT_HEALTH_TARGET_DIR",
+        "AGENT_HEALTH_CACHE_DIR",
+        "AGENT_HEALTH_OCR_ENGINE",
+    ]
+    for name in names:
+        monkeypatch.delenv(name)
+
+    assert MODULE.main(["doctor"]) == 2
+    captured = capsys.readouterr()
+    for name in names:
+        assert name in captured.err
+
+
+def test_doctor_reports_all_missing_vision_environment(workspace, monkeypatch, capsys):
+    monkeypatch.setenv("AGENT_HEALTH_OCR_ENGINE", "vision")
+    monkeypatch.delenv("AGENT_HEALTH_VISION_API_KEY", raising=False)
+    monkeypatch.delenv("AGENT_HEALTH_VISION_MODEL", raising=False)
+
+    assert MODULE.main(["doctor"]) == 2
+    captured = capsys.readouterr()
+    assert "AGENT_HEALTH_VISION_API_KEY" in captured.err
+    assert "AGENT_HEALTH_VISION_MODEL" in captured.err
+
+
+def test_doctor_maps_missing_paddle_dependency(workspace, monkeypatch, capsys):
+    import pro.ledin.ocr as ocr
+
+    monkeypatch.setenv("AGENT_HEALTH_OCR_ENGINE", "paddleocr")
+    monkeypatch.setattr(
+        ocr,
+        "probe_engine_requirements",
+        lambda engine, **kwargs: ocr.RequirementResult(
+            engine=engine,
+            available=False,
+            code="missing_paddleocr_package",
+            missing_components=("paddleocr", "paddle"),
+            ocr_extra="paddle",
+            component_type="python-package",
+            first_run_note="First use downloads OCR models and may take several minutes.",
+        ),
+    )
+
+    assert MODULE.main(["doctor"]) == 2
+    captured = capsys.readouterr()
+    assert "missing_paddleocr_package" in captured.err
+    assert "Missing: paddleocr, paddle" in captured.err
+    assert "Install extra: pro-ledin-healthos[paddle]" in captured.err
+    assert "Python:" in captured.err
+    assert "rerun the original healthos command" in captured.err
+    assert "ocr.py" not in captured.err
+
+
+def test_doctor_maps_missing_binary_to_system_package(workspace, monkeypatch, capsys):
+    import pro.ledin.ocr as ocr
+
+    monkeypatch.setattr(
+        ocr,
+        "probe_engine_requirements",
+        lambda engine, **kwargs: ocr.RequirementResult(
+            engine=engine,
+            available=False,
+            code="missing_tesseract_binary",
+            missing_component="tesseract",
+            component_type="binary",
+        ),
+    )
+
+    assert MODULE.main(["doctor"]) == 2
+    assert "Install as a platform system package" in capsys.readouterr().err
+
+
+def test_healthos_consumes_real_ocr_requirement_contract():
+    result = REAL_PROBE_ENGINE_REQUIREMENTS(
+        "paddleocr", caps={"has_paddleocr": False, "has_paddle": False}
+    )
+    diagnostic = MODULE.requirement_diagnostic(result)
+    assert diagnostic.code == "missing_paddleocr_package"
+    assert diagnostic.missing_components == ("paddleocr", "paddle")
+    assert diagnostic.healthos_extra == "pro-ledin-healthos[paddle]"
+
+
+def test_doctor_reports_pdf_backend_alternatives(workspace, monkeypatch, capsys):
+    import pro.ledin.ocr as ocr
+
+    monkeypatch.setattr(
+        ocr,
+        "probe_pdf_requirements",
+        lambda **kwargs: ocr.RequirementResult(
+            engine="pdf",
+            available=False,
+            code="missing_pdf_render_backend",
+            missing_components=("pdftoppm", "pymupdf"),
+            components_relation="any",
+            ocr_extra="pdf",
+            component_type="binary-or-python-package",
+        ),
+    )
+
+    assert MODULE.main(["doctor"]) == 2
+    captured = capsys.readouterr().err
+    assert "Missing (any one): pdftoppm or pymupdf" in captured
+    assert "Install extra: pro-ledin-ocr[pdf]" in captured
+    assert "Or install the equivalent platform system package" in captured
+
+
+def test_configuration_failure_does_not_recommend_package_install(workspace, monkeypatch, capsys):
+    import pro.ledin.ocr as ocr
+
+    monkeypatch.setattr(
+        ocr,
+        "probe_engine_requirements",
+        lambda engine, **kwargs: ocr.RequirementResult(
+            engine=engine,
+            available=False,
+            code="missing_vision_api_key",
+            missing_component="vision_api_key",
+            ocr_extra="vision",
+            component_type="configuration",
+        ),
+    )
+
+    assert MODULE.main(["doctor"]) == 2
+    captured = capsys.readouterr().err
+    assert "Set environment variable: AGENT_HEALTH_VISION_API_KEY" in captured
+    assert "Install extra" not in captured
+
+
+def test_preflight_reports_stale_ocr_api(workspace, monkeypatch, capsys):
+    monkeypatch.delattr(OCR, "probe_pdf_requirements")
+
+    assert MODULE.main(["doctor"]) == 2
+    captured = capsys.readouterr().err
+    assert "OCR_PACKAGE_TOO_OLD" in captured
+    assert "probe_pdf_requirements" in captured
+    assert "pro-ledin-ocr>=0.5.1" in captured
+
+
+@pytest.mark.parametrize("command", ["index", "check", "prune"])
+def test_commands_stop_at_shared_preflight(workspace, monkeypatch, command):
+    source, target, cache, log = workspace
+    (source / "child.png").write_bytes(PNG_1X1)
+    import pro.ledin.ocr as ocr
+
+    monkeypatch.setattr(
+        ocr,
+        "probe_engine_requirements",
+        lambda engine, **kwargs: ocr.RequirementResult(
+            engine=engine,
+            available=False,
+            code="missing_tesseract_binary",
+            missing_component="tesseract",
+            component_type="binary",
+        ),
+    )
+
+    assert MODULE.main([command]) == 2
+    assert not any(target.iterdir())
+    assert not cache.exists()
+    assert ocr_calls(log) == []
 
 
 def test_run_ocr_uses_installed_ocr_05_api(workspace, monkeypatch):
     source, _, _, _ = workspace
     (source / "child.png").write_bytes(PNG_1X1)
-    monkeypatch.delenv("AGENT_HEALTH_OCR_SCRIPT", raising=False)
     import pro.ledin.ocr as ocr
 
     captured = {}
@@ -231,50 +414,22 @@ def test_run_ocr_uses_installed_ocr_05_api(workspace, monkeypatch):
     monkeypatch.setattr(ocr, "recognize", recognize)
     config = MODULE.load_config()
     document = MODULE.scan_sources(config.sources)[0]
-    markdown = MODULE.run_ocr(config, document)
+    result = MODULE.run_ocr(config, document)
 
     assert isinstance(captured["options"], ocr.RecognizeOptions)
     assert captured["options"].engine == "tesseract"
-    assert "recognized" in markdown
-
-
-def test_override_ocr_script_still_loads_from_file(workspace):
-    # With AGENT_HEALTH_OCR_SCRIPT set (fixture default), the override file is
-    # loaded via importlib rather than the installed package.
-    config = MODULE.load_config()
-    assert config.ocr_script is not None
-    module = MODULE.resolve_ocr_module(config)
-    assert hasattr(module, "recognize")
-    assert hasattr(module, "RecognizeOptions")
-
-
-def test_load_ocr_module_is_cached(tmp_path):
-    script = tmp_path / "fake_ocr_cache.py"
-    script.write_text(FAKE_OCR, encoding="utf-8")
-    first = MODULE.load_ocr_module(script)
-    second = MODULE.load_ocr_module(script)
-    assert first is second
-
-
-def test_load_ocr_module_registers_in_sys_modules(tmp_path):
-    # Regression guard: the loaded module must be registered in sys.modules
-    # *before* exec_module() runs, or dataclasses using
-    # `from __future__ import annotations` (like FAKE_OCR and real ocr.py)
-    # crash on Python 3.14 while resolving their own field annotations.
-    script = tmp_path / "fake_ocr_registered.py"
-    script.write_text(FAKE_OCR, encoding="utf-8")
-    module = MODULE.load_ocr_module(script)
-    assert sys.modules.get(f"healthos_ocr_{script.stem}") is module
-    # Constructing a dataclass instance from the loaded module must not raise.
-    module.RecognizeOptions(engine="tesseract")
+    assert "recognized" in result.markdown
 
 
 def test_run_ocr_wraps_ocr_module_errors(workspace, monkeypatch):
     source, _, _, _ = workspace
     (source / "child.png").write_bytes(PNG_1X1)
-    failing_script = source.parent / "failing_ocr.py"
-    failing_script.write_text(FAILING_OCR, encoding="utf-8")
-    monkeypatch.setenv("AGENT_HEALTH_OCR_SCRIPT", str(failing_script))
+    import pro.ledin.ocr as ocr
+
+    def fail(path, options=None):
+        raise ocr.OcrError("boom")
+
+    monkeypatch.setattr(ocr, "recognize", fail)
     config = MODULE.load_config()
     document = MODULE.scan_sources(config.sources)[0]
     with pytest.raises(MODULE.RecognitionError, match="boom"):
@@ -284,9 +439,12 @@ def test_run_ocr_wraps_ocr_module_errors(workspace, monkeypatch):
 def test_main_stops_and_reports_stderr_on_recognition_error(workspace, monkeypatch, capsys):
     source, target, _, _ = workspace
     (source / "child.png").write_bytes(PNG_1X1)
-    failing_script = source.parent / "failing_ocr.py"
-    failing_script.write_text(FAILING_OCR, encoding="utf-8")
-    monkeypatch.setenv("AGENT_HEALTH_OCR_SCRIPT", str(failing_script))
+    import pro.ledin.ocr as ocr
+
+    def fail(path, options=None):
+        raise ocr.OcrError("boom")
+
+    monkeypatch.setattr(ocr, "recognize", fail)
 
     assert MODULE.main([]) == 1
 
@@ -348,6 +506,115 @@ def test_vision_api_url_is_optional(workspace, monkeypatch):
     monkeypatch.setenv("AGENT_HEALTH_VISION_MODEL", "vision-model")
     monkeypatch.delenv("AGENT_HEALTH_VISION_API_URL", raising=False)
     assert MODULE.load_config().vision_api_url is None
+
+
+def test_paddle_vl_config_reaches_ocr_and_profile(workspace, monkeypatch):
+    source, _, _, _ = workspace
+    (source / "table.png").write_bytes(PNG_1X1)
+    monkeypatch.setenv("AGENT_HEALTH_OCR_ENGINE", "paddleocr-vl-mlx")
+    monkeypatch.setenv(
+        "AGENT_HEALTH_PADDLE_VL_SERVER_URL", "http://127.0.0.1:8111/"
+    )
+    monkeypatch.setenv(
+        "AGENT_HEALTH_PADDLE_VL_MODEL", "PaddlePaddle/PaddleOCR-VL-1.6"
+    )
+    captured = {}
+    import pro.ledin.ocr as ocr
+
+    def recognize(path, options):
+        captured["options"] = options
+        return fake_recognize(path, options)
+
+    monkeypatch.setattr(ocr, "recognize", recognize)
+    config = MODULE.load_config()
+    MODULE.run_ocr(config, MODULE.scan_sources(config.sources)[0])
+    options = captured["options"]
+    assert options.paddle_vl_server_url == "http://127.0.0.1:8111/"
+    assert options.paddle_vl_model == "PaddlePaddle/PaddleOCR-VL-1.6"
+    assert config.profile["ocr_output_schema"] == MODULE.OCR_OUTPUT_SCHEMA_VERSION
+    assert config.profile["paddle_vl_model"] == options.paddle_vl_model
+
+
+def test_doctor_reports_missing_paddle_vl_environment(workspace, monkeypatch, capsys):
+    monkeypatch.setenv("AGENT_HEALTH_OCR_ENGINE", "paddleocr-vl-mlx")
+    monkeypatch.delenv("AGENT_HEALTH_PADDLE_VL_SERVER_URL", raising=False)
+    monkeypatch.delenv("AGENT_HEALTH_PADDLE_VL_MODEL", raising=False)
+    assert MODULE.main(["doctor"]) == 2
+    captured = capsys.readouterr().err
+    assert "AGENT_HEALTH_PADDLE_VL_SERVER_URL" in captured
+    assert "AGENT_HEALTH_PADDLE_VL_MODEL" in captured
+
+
+def test_doctor_reports_stopped_paddle_vl_service(workspace, monkeypatch, capsys):
+    monkeypatch.setenv("AGENT_HEALTH_OCR_ENGINE", "paddleocr-vl-mlx")
+    monkeypatch.setenv(
+        "AGENT_HEALTH_PADDLE_VL_SERVER_URL", "http://127.0.0.1:8111/"
+    )
+    monkeypatch.setenv("AGENT_HEALTH_PADDLE_VL_MODEL", "model")
+
+    def unavailable(*args, **kwargs):
+        raise ConnectionRefusedError("stopped")
+
+    monkeypatch.setattr(MODULE.socket, "create_connection", unavailable)
+    assert MODULE.main(["doctor"]) == 2
+    captured = capsys.readouterr().err
+    assert "PADDLE_VL_SERVER_UNAVAILABLE" in captured
+    assert "mlx_vlm.server --host 127.0.0.1 --port 8111" in captured
+
+
+def test_native_markdown_and_issues_survive_cache_and_output(
+    workspace, monkeypatch
+):
+    source, target, cache, _ = workspace
+    (source / "table.png").write_bytes(PNG_1X1)
+    import pro.ledin.ocr as ocr
+
+    def recognize(path, options):
+        return [{
+            "n": 1,
+            "source": "paddleocr-vl-mlx",
+            "mean_conf": None,
+            "flag": None,
+            "text": "Eye\tSPH\nOD\t+2.50",
+            "markdown": "| Eye | SPH |\n| --- | --- |\n| OD | +2.50 |",
+            "issues": [],
+            "words": [],
+        }]
+
+    monkeypatch.setattr(ocr, "recognize", recognize)
+    monkeypatch.setattr(ocr, "to_markdown", REAL_TO_MARKDOWN)
+    assert MODULE.main(["index"]) == 0
+    output = (target / "table.md").read_text(encoding="utf-8")
+    assert "| --- | --- |" in output
+    assert 'status: "recognized"' in output
+    response_path = next((cache / "responses").glob("*/*.json"))
+    response = json.loads(response_path.read_text(encoding="utf-8"))
+    assert response["version"] == MODULE.CACHE_RESPONSE_VERSION
+    assert response["issues"] == []
+    assert "| --- | --- |" in response["markdown"]
+
+
+def test_unstructured_table_issue_is_not_silently_clean(workspace, monkeypatch):
+    source, target, _, _ = workspace
+    (source / "table.png").write_bytes(PNG_1X1)
+    import pro.ledin.ocr as ocr
+
+    def recognize(path, options):
+        return [{
+            "n": 1,
+            "source": "paddleocr",
+            "mean_conf": 90.0,
+            "flag": "review-vision",
+            "text": "SPH\nCYL\nOD\n+2.50\n0.00",
+            "issues": ["table_like_unstructured"],
+            "words": [],
+        }]
+
+    monkeypatch.setattr(ocr, "recognize", recognize)
+    assert MODULE.main(["index"]) == 0
+    output = (target / "table.md").read_text(encoding="utf-8")
+    assert 'status: "failed"' in output
+    assert '"table_like_unstructured"' in output
 
 
 def test_obsolete_vision_api_engine_is_rejected(workspace, monkeypatch):
@@ -435,8 +702,6 @@ def test_multiple_source_dirs_mirror_contents_flat(tmp_path, monkeypatch):
     cache = tmp_path / "cache"
     for directory in (src_child, src_adult, target):
         directory.mkdir()
-    ocr_script = tmp_path / "fake_ocr.py"
-    ocr_script.write_text(FAKE_OCR, encoding="utf-8")
     # Multiple source dirs mirror only their contents, flat, with no source
     # directory name prepended. Distinct documents that collide on the same
     # relative path are disambiguated by a content-hash filename prefix.
@@ -448,7 +713,6 @@ def test_multiple_source_dirs_mirror_contents_flat(tmp_path, monkeypatch):
         "AGENT_HEALTH_TARGET_DIR": str(target),
         "AGENT_HEALTH_CACHE_DIR": str(cache),
         "AGENT_HEALTH_OCR_ENGINE": "tesseract",
-        "AGENT_HEALTH_OCR_SCRIPT": str(ocr_script),
         "AGENT_HEALTH_OCR_TIMEOUT_SECONDS": "30",
     }
     for key, value in env.items():
@@ -471,8 +735,6 @@ def test_multiple_source_dirs_dedupe_identical_content(tmp_path, monkeypatch):
     cache = tmp_path / "cache"
     for directory in (src_child, src_adult, target):
         directory.mkdir()
-    ocr_script = tmp_path / "fake_ocr.py"
-    ocr_script.write_text(FAKE_OCR, encoding="utf-8")
     # Identical content at the same relative path is the same document; it
     # must collapse to a single output, not produce a spurious hash prefix.
     (src_child / "report.png").write_bytes(PNG_1X1)
@@ -483,7 +745,6 @@ def test_multiple_source_dirs_dedupe_identical_content(tmp_path, monkeypatch):
         "AGENT_HEALTH_TARGET_DIR": str(target),
         "AGENT_HEALTH_CACHE_DIR": str(cache),
         "AGENT_HEALTH_OCR_ENGINE": "tesseract",
-        "AGENT_HEALTH_OCR_SCRIPT": str(ocr_script),
         "AGENT_HEALTH_OCR_TIMEOUT_SECONDS": "30",
     }
     for key, value in env.items():
@@ -758,15 +1019,14 @@ def test_superseded_cache_deletion_waits_for_success(workspace, monkeypatch):
     old_cache_files = sorted((cache / "responses").glob("*/*.json"))
     old_manifest = (cache / "manifest.json").read_bytes()
 
-    partial_ocr = source.parent / "partial_ocr.py"
-    partial_ocr.write_text(
-        FAKE_OCR.replace(
-            "name = os.path.basename(str(path)).lower()",
-            'name = os.path.basename(str(path)).lower()\n        if name == "b.png":\n            raise OcrError("second failed")',
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("AGENT_HEALTH_OCR_SCRIPT", str(partial_ocr))
+    import pro.ledin.ocr as ocr
+
+    def partial_recognize(path, options=None):
+        if Path(path).name == "b.png":
+            raise ocr.OcrError("second failed")
+        return fake_recognize(path, options)
+
+    monkeypatch.setattr(ocr, "recognize", partial_recognize)
     monkeypatch.setenv("AGENT_HEALTH_OCR_ENGINE", "easyocr")
 
     assert MODULE.main(["index", "--force-ocr", "--force-overwrite"]) == 1

@@ -36,6 +36,7 @@ pip install pro-ledin-healthos            # pulls in pro-ledin-ocr
 pip install "pro-ledin-healthos[vision]"  # + OpenAI-compatible vision engine
 pip install "pro-ledin-healthos[easyocr]" # + EasyOCR
 pip install "pro-ledin-healthos[paddle]"  # + PaddleOCR
+pip install "pro-ledin-healthos[paddle-vl]" # + PaddleOCR-VL parser client
 ```
 
 Installs the `healthos` console script. System binaries `poppler` and
@@ -49,6 +50,7 @@ command line for the `healthos` command:
 | User types | Run |
 |---|---|
 | `$healthos` | `healthos index` |
+| `$healthos doctor` | `healthos doctor` |
 | `$healthos index` | `healthos index` |
 | `$healthos check` | `healthos check` |
 | `$healthos prune --dry-run` | `healthos prune --dry-run` |
@@ -57,14 +59,16 @@ Routing rules:
 
 1. Strip the leading `$healthos` token. Pass the rest verbatim as arguments to
    the `healthos` command. When nothing follows, default to `index`.
-2. Before running, confirm the required `AGENT_HEALTH_*` variables are set (see
-   below). If any are missing, stop and report exactly which — never invent
-   paths, tokens, or model names.
+2. Run the requested command directly. Every HealthOS command performs the same
+   scripted preflight before any document, cache, OCR, or write operation. It
+   validates selected engine plus a PDF backend (Poppler or PyMuPDF). Do
+   not construct a shell environment-variable check and do not prepend a
+   separate `healthos doctor` invocation.
 3. After the run, report how many documents were mirrored into the target.
    Do not interpret or diagnose medical content. If the run stopped on a
    recognition error, report the stderr message verbatim.
 
-Supported commands are `index`, `check`, and `prune`. Treat an unknown command
+Supported commands are `doctor`, `index`, `check`, and `prune`. Treat an unknown command
 as a user typo and ask before running.
 
 ## Boundaries
@@ -94,7 +98,7 @@ prepended. When distinct documents from different sources collide on the same
 relative path, the second gets a short content-hash filename prefix.
 
 `AGENT_HEALTH_OCR_ENGINE` maps to the ocr package's `RecognizeOptions.engine`
-(for example `tesseract`, `easyocr`, `paddleocr`, or `vision`).
+(for example `tesseract`, `easyocr`, `paddleocr`, `paddleocr-vl-mlx`, or `vision`).
 
 When `AGENT_HEALTH_OCR_ENGINE=vision`, also set:
 
@@ -107,6 +111,20 @@ AGENT_HEALTH_VISION_MODEL=model-name
 These map to `RecognizeOptions.vision_api_url`, `.vision_api_key`, and
 `.vision_model`.
 
+When `AGENT_HEALTH_OCR_ENGINE=paddleocr-vl-mlx`, also set:
+
+```text
+AGENT_HEALTH_PADDLE_VL_SERVER_URL=http://127.0.0.1:8111/
+AGENT_HEALTH_PADDLE_VL_MODEL=PaddlePaddle/PaddleOCR-VL-1.6
+```
+
+Follow PaddleOCR's Apple Silicon guide in order: validate direct local
+`PaddleOCRVL` inference first, then run the VLM-only backend with
+`mlx_vlm.server --host 127.0.0.1 --port 8111`. Do not call that service directly
+with document images; HealthOS invokes the full layout pipeline. Non-loopback
+URLs are rejected because medical documents must stay local.
+Preflight verifies that configured loopback service is reachable before scanning.
+
 Migration from HealthOS 0.5: replace `AGENT_HEALTH_OCR_ENGINE=vision-api` with
 `AGENT_HEALTH_OCR_ENGINE=vision`; old value is rejected.
 
@@ -117,11 +135,6 @@ Optional overrides:
   only bounds the `vision` engine's HTTP request (via the openai SDK's own
   client timeout); local engines (tesseract/easyocr/paddleocr) have no
   external kill switch and run to completion.
-- `AGENT_HEALTH_OCR_SCRIPT` — escape hatch to use an alternative `ocr.py`-shaped
-  module loaded from a file path (via `importlib`) instead of the installed
-  `pro.ledin.ocr` package. The file must define `RecognizeOptions`,
-  `recognize()`, `to_markdown()`, and `OcrError` with the same names/shapes.
-  By default (unset) HealthOS imports the installed `pro-ledin-ocr` package.
 - `AGENT_HEALTH_CACHE_IGNORE_PROFILE` — comma-separated profile fields excluded
   from cache hashing. Default: `healthos_version`. Unknown fields are rejected.
 
@@ -136,11 +149,17 @@ vault or skill repository.
 
 ## Workflow
 
-1. Verify source, target, and cache paths are distinct and non-nested.
-2. Run recognition to mirror the source tree:
+1. Run recognition to mirror the source tree. Built-in preflight validates all
+   required variables, paths, installed OCR package, and selected engine first:
 
 ```bash
 healthos index
+```
+
+2. Run an isolated diagnostic only when requested or when troubleshooting:
+
+```bash
+healthos doctor
 ```
 
 3. Run a non-writing consistency check when needed:
@@ -162,6 +181,7 @@ Refresh OCR and overwrite output are separate permissions:
 healthos index --force-ocr
 healthos index --force-overwrite
 healthos index --force-ocr --force-overwrite
+healthos index --quiet
 ```
 
 `--force-ocr` refreshes cached recognition only when output can be replaced
@@ -176,6 +196,88 @@ healthos index --single-file path/inside/source.pdf
 
 `index` is the default command, so bare `healthos` behaves
 the same as `healthos index`.
+
+If preflight reports missing dependencies, use its engine, component, package
+extra/system-binary, and Python executable fields to choose an installation
+command from the OCR engine setup reference. Inspect platform, architecture,
+Python environment, and GPU only as required by selected engine. Explain
+download, disk, CPU/GPU, and first-run model impact; request approval; install
+only approved dependencies into the environment owning `healthos`; then rerun
+the original command unchanged. Never install automatically. EasyOCR and
+PaddleOCR may download models on first use and take several minutes; live OCR
+progress remains visible.
+
+## Long-Running Operations
+
+Estimate likely duration before starting a corpus-wide command. Do not promise
+an exact finish time; report the factors, approximate range, and monitoring
+method instead.
+
+1. Identify the selected engine and whether its models have completed their
+   first download. PaddleOCR and EasyOCR have high startup and model costs;
+   `vision` also depends on network and provider latency.
+2. Run `healthos index --dry-run` to count planned work without OCR or writes.
+   Source scanning can itself be slow on cloud-backed directories, so use a
+   generous foreground timeout or detach it when prior scans exceeded limits.
+3. Consider file count, page count, scan resolution, and whether the corpus is
+   mostly image-only PDFs. Large or multi-page scans can take several minutes
+   per document with PaddleOCR on CPU.
+4. If a better estimate is needed, ask before running one representative file
+   with `healthos index --single-file path/inside/source.pdf`. This performs
+   real OCR and may write its cache and output. Extrapolate only as a rough
+   range because document sizes vary.
+
+Treat an operation as long-running when it includes first model downloads,
+PaddleOCR or EasyOCR over more than a small sample, large/multi-page scans, a
+cloud-backed corpus scan, or a batch whose estimated duration approaches the
+command runner's timeout. Run a short operation in the foreground with a
+sufficient timeout. Run a long batch detached so the agent tool timeout does
+not own the HealthOS process lifecycle.
+
+Before a detached run, check for an existing HealthOS process and do not start a
+duplicate against the same corpus. Use a unique run ID, keep logs and the PID
+under `/tmp/opencode/`, inherit the already configured environment, and never
+put API keys or other secrets in command arguments, logs, or PID files:
+
+```bash
+run_id=$(date +%Y%m%d-%H%M%S)
+log="/tmp/opencode/healthos-index-$run_id.log"
+pid_file="/tmp/opencode/healthos-index-$run_id.pid"
+nohup env PYTHONUNBUFFERED=1 healthos index >"$log" 2>&1 < /dev/null &
+pid=$!
+printf '%s\n' "$pid" >"$pid_file"
+```
+
+Do not add `--quiet` when progress is needed in the log. The launching shell
+must return immediately after recording the PID. Verify the process exists and
+inspect the beginning of the log before reporting a successful start. Report
+the PID-file and log paths to the user. Replace `healthos index` with
+`healthos check`, `healthos prune`, or a dry-run command when that operation is
+also expected to exceed the runner timeout.
+
+Monitor without attaching the process to the agent command timeout:
+
+```bash
+pid=$(<"$pid_file")
+ps -p "$pid"
+tail -f "$log"
+```
+
+Agents should prefer their file-reading tools over a persistent `tail -f` call.
+Use `tail -f` only as a user-facing terminal command. Stop with `SIGTERM`, then
+verify the process exited before considering a stronger signal:
+
+```bash
+pid=$(<"$pid_file")
+kill "$pid"
+```
+
+After the PID exits, inspect the final command summary and any terminal error in
+the log, then run `healthos check` using the same foreground/detached decision.
+If the process was interrupted or failed, report the last error and rerun the
+same `healthos index` command after resolving it. HealthOS cache and manifest
+handling make retries resumable: valid completed work is skipped, while the
+interrupted document is processed again.
 
 ## Output Rules
 

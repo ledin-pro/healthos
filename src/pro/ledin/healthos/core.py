@@ -7,9 +7,7 @@ deterministic wrapper: scanning the read-only source tree, caching recognized
 Markdown, and writing tracked Markdown that mirrors the source tree under the
 target directory.
 
-By default the installed `pro.ledin.ocr` package is used. Set
-`AGENT_HEALTH_OCR_SCRIPT` to load an alternative `ocr.py`-shaped module from a
-file path instead (importlib escape hatch).
+The installed `pro.ledin.ocr` package is used directly.
 """
 
 from __future__ import annotations
@@ -17,23 +15,55 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
-import importlib
-import importlib.util
 import json
 import os
 import re
+import socket
 import sys
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from types import ModuleType
 from typing import Any, Iterable
+from urllib.parse import urlparse
 
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
+OCR_OUTPUT_SCHEMA_VERSION = 2
+CACHE_RESPONSE_VERSION = 2
 SUPPORTED_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png"}
-SUPPORTED_OCR_ENGINES = {"tesseract", "easyocr", "paddleocr", "vision"}
+SUPPORTED_OCR_ENGINES = {
+    "tesseract", "easyocr", "paddleocr", "paddleocr-vl-mlx", "vision"
+}
 VISION_ENGINE = "vision"
+PADDLE_VL_ENGINE = "paddleocr-vl-mlx"
+# Minimum pro-ledin-ocr API HealthOS depends on. Checked at runtime because an
+# install-time pin cannot catch a stale package in the active environment.
+REQUIRED_OCR_ATTRIBUTES = (
+    "RecognizeOptions",
+    "recognize",
+    "to_markdown",
+    "OcrError",
+    "OcrRequirementError",
+    "probe_engine_requirements",
+    "probe_pdf_requirements",
+)
+# pro-ledin-ocr extras that HealthOS re-exports. Extras without a HealthOS
+# counterpart fall back to the pro-ledin-ocr name so guidance stays installable.
+HEALTHOS_EXTRAS = {
+    "vision": "pro-ledin-healthos[vision]",
+    "easyocr": "pro-ledin-healthos[easyocr]",
+    "paddle": "pro-ledin-healthos[paddle]",
+    "paddle-vl": "pro-ledin-healthos[paddle-vl]",
+    "pdf": "pro-ledin-ocr[pdf]",
+    "cv": "pro-ledin-ocr[cv]",
+}
+# OCR configuration components mapped back to the variable HealthOS owns.
+CONFIG_COMPONENT_ENV = {
+    "vision_api_key": "AGENT_HEALTH_VISION_API_KEY",
+    "vision_model": "AGENT_HEALTH_VISION_MODEL",
+    "paddle_vl_server_url": "AGENT_HEALTH_PADDLE_VL_SERVER_URL",
+    "paddle_vl_model": "AGENT_HEALTH_PADDLE_VL_MODEL",
+}
 BANNED_OPENERS = (
     "вот распознанный текст",
     "вот транскрипция",
@@ -59,13 +89,40 @@ class Config:
     vision_api_url: str | None
     vision_api_key: str | None
     vision_model: str | None
-    # None -> use the installed `pro.ledin.ocr` package. A Path -> load an
-    # ocr.py-shaped module from that file via importlib (AGENT_HEALTH_OCR_SCRIPT).
-    ocr_script: Path | None
+    paddle_vl_server_url: str | None
+    paddle_vl_model: str | None
     timeout: int
     profile: dict[str, Any]
     profile_ignored: tuple[str, ...]
     profile_hash: str
+    # Live OCR progress logging. Not part of the cache profile.
+    verbose: bool = True
+
+
+@dataclass(frozen=True)
+class PreflightDiagnostic:
+    category: str
+    code: str
+    message: str
+    engine: str | None = None
+    missing_component: str | None = None
+    missing_components: tuple[str, ...] = ()
+    components_relation: str = "all"
+    healthos_extra: str | None = None
+    component_type: str | None = None
+    first_run_note: str | None = None
+
+
+@dataclass(frozen=True)
+class PreflightResult:
+    config: Config | None
+    diagnostics: tuple[PreflightDiagnostic, ...]
+    ocr_version: str | None = None
+    ocr_first_run_note: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.config is not None and not self.diagnostics
 
 
 @dataclass(frozen=True)
@@ -75,6 +132,12 @@ class SourceDocument:
     sha256: str
     size: int
     mtime_ns: int
+
+
+@dataclass(frozen=True)
+class RecognitionResult:
+    markdown: str
+    issues: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -95,6 +158,7 @@ class InspectionItem:
     output_path: Path
     manifest_entry: ManifestEntry | None
     cached_markdown: str | None
+    cached_issues: tuple[str, ...]
     recognized_at: str | None
     rendered_cache: str | None
     cache_error: str | None
@@ -210,7 +274,7 @@ def parse_ignored_profile_fields(value: str, profile: dict[str, Any]) -> tuple[s
     return fields
 
 
-def load_config(ignore_profile: str | None = None) -> Config:
+def load_config(ignore_profile: str | None = None, verbose: bool = True) -> Config:
     sources = parse_source_dirs(required_env("AGENT_HEALTH_SOURCE_DIR"))
     target = expanded_path(required_env("AGENT_HEALTH_TARGET_DIR"))
     cache = expanded_path(required_env("AGENT_HEALTH_CACHE_DIR"))
@@ -226,18 +290,15 @@ def load_config(ignore_profile: str | None = None) -> Config:
     vision_api_url: str | None = None
     vision_api_key: str | None = None
     vision_model: str | None = None
+    paddle_vl_server_url: str | None = None
+    paddle_vl_model: str | None = None
     if engine == VISION_ENGINE:
         vision_api_url = os.environ.get("AGENT_HEALTH_VISION_API_URL", "").strip() or None
         vision_api_key = required_env("AGENT_HEALTH_VISION_API_KEY")
         vision_model = required_env("AGENT_HEALTH_VISION_MODEL")
-
-    # By default use the installed `pro.ledin.ocr` package. An explicit
-    # AGENT_HEALTH_OCR_SCRIPT points at an ocr.py-shaped module loaded from a
-    # file path via importlib (escape hatch for local/forked ocr).
-    ocr_override = os.environ.get("AGENT_HEALTH_OCR_SCRIPT", "").strip()
-    ocr_script: Path | None = expanded_path(ocr_override) if ocr_override else None
-    if ocr_script is not None and not ocr_script.is_file():
-        raise RecognitionError(f"ocr.py script not found: {ocr_script}")
+    elif engine == PADDLE_VL_ENGINE:
+        paddle_vl_server_url = required_env("AGENT_HEALTH_PADDLE_VL_SERVER_URL")
+        paddle_vl_model = required_env("AGENT_HEALTH_PADDLE_VL_MODEL")
 
     try:
         timeout = int(os.environ.get("AGENT_HEALTH_OCR_TIMEOUT_SECONDS", "600"))
@@ -250,6 +311,9 @@ def load_config(ignore_profile: str | None = None) -> Config:
         "engine": engine,
         "vision_api_url": vision_api_url,
         "vision_model": vision_model,
+        "paddle_vl_server_url": paddle_vl_server_url,
+        "paddle_vl_model": paddle_vl_model,
+        "ocr_output_schema": OCR_OUTPUT_SCHEMA_VERSION,
         "healthos_version": VERSION,
     }
     ignored_value = (
@@ -269,12 +333,287 @@ def load_config(ignore_profile: str | None = None) -> Config:
         vision_api_url=vision_api_url,
         vision_api_key=vision_api_key,
         vision_model=vision_model,
-        ocr_script=ocr_script,
+        paddle_vl_server_url=paddle_vl_server_url,
+        paddle_vl_model=paddle_vl_model,
         timeout=timeout,
         profile=profile,
         profile_ignored=profile_ignored,
         profile_hash=sha256_bytes(canonical_json(profile_for_hash).encode("utf-8")),
+        verbose=verbose,
     )
+
+
+def requirement_diagnostic(result: Any) -> PreflightDiagnostic:
+    components = getattr(result, "missing_components", ()) or (
+        (result.missing_component,) if result.missing_component else ()
+    )
+    component_type = result.component_type
+    # Only Python-package failures are fixed by installing a HealthOS extra.
+    # Configuration failures need an environment variable, and binaries need a
+    # platform package, so they must not be rendered as an extra to install.
+    installable = component_type in {
+        "python-package",
+        "python-runtime",
+        "binary-or-python-package",
+    }
+    extra = HEALTHOS_EXTRAS.get(result.ocr_extra) if installable else None
+    if component_type == "configuration":
+        category = "environment"
+    elif component_type == "binary":
+        category = "binary"
+    elif component_type == "engine":
+        category = "environment"
+    else:
+        category = "package"
+    return PreflightDiagnostic(
+        category=category,
+        code=result.code,
+        message=str(result.code).replace("_", " ").capitalize(),
+        engine=result.engine,
+        missing_component=result.missing_component,
+        missing_components=components,
+        components_relation=getattr(result, "components_relation", "all"),
+        healthos_extra=extra,
+        component_type=component_type,
+        first_run_note=result.first_run_note,
+    )
+
+
+def probe_paddle_vl_service(server_url: str) -> PreflightDiagnostic | None:
+    parsed = urlparse(server_url)
+    host = parsed.hostname
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if not host:
+        return PreflightDiagnostic(
+            category="service",
+            code="PADDLE_VL_SERVER_UNAVAILABLE",
+            message=f"Invalid PaddleOCR-VL server URL: {server_url}",
+            engine=PADDLE_VL_ENGINE,
+            missing_component="paddle_vl_server_url",
+            component_type="service",
+        )
+    try:
+        with socket.create_connection((host, port), timeout=1.0):
+            return None
+    except OSError as exc:
+        return PreflightDiagnostic(
+            category="service",
+            code="PADDLE_VL_SERVER_UNAVAILABLE",
+            message=f"PaddleOCR-VL service is not reachable at {server_url}: {exc}",
+            engine=PADDLE_VL_ENGINE,
+            missing_component="paddle_vl_server_url",
+            component_type="service",
+        )
+
+
+def run_preflight(
+    ignore_profile: str | None = None, verbose: bool = True
+) -> PreflightResult:
+    required = [
+        "AGENT_HEALTH_SOURCE_DIR",
+        "AGENT_HEALTH_TARGET_DIR",
+        "AGENT_HEALTH_CACHE_DIR",
+        "AGENT_HEALTH_OCR_ENGINE",
+    ]
+    engine = os.environ.get("AGENT_HEALTH_OCR_ENGINE", "").strip()
+    if engine == VISION_ENGINE:
+        required.extend(["AGENT_HEALTH_VISION_API_KEY", "AGENT_HEALTH_VISION_MODEL"])
+    elif engine == PADDLE_VL_ENGINE:
+        required.extend([
+            "AGENT_HEALTH_PADDLE_VL_SERVER_URL",
+            "AGENT_HEALTH_PADDLE_VL_MODEL",
+        ])
+    missing = [name for name in required if not os.environ.get(name, "").strip()]
+    if missing:
+        return PreflightResult(
+            config=None,
+            diagnostics=tuple(
+                PreflightDiagnostic(
+                    category="environment",
+                    code="MISSING_ENVIRONMENT_VARIABLE",
+                    message=f"Missing required environment variable: {name}",
+                    missing_component=name,
+                    component_type="configuration",
+                )
+                for name in missing
+            ),
+        )
+
+    try:
+        config = load_config(ignore_profile=ignore_profile, verbose=verbose)
+    except RecognitionError as exc:
+        message = str(exc)
+        category = "path" if "path" in message.lower() or "director" in message.lower() else "environment"
+        return PreflightResult(
+            config=None,
+            diagnostics=(
+                PreflightDiagnostic(
+                    category=category,
+                    code="INVALID_CONFIGURATION",
+                    message=message,
+                    engine=engine or None,
+                    component_type="configuration",
+                ),
+            ),
+        )
+
+    try:
+        import pro.ledin.ocr as ocr
+    except (ImportError, OSError) as exc:
+        return PreflightResult(
+            config=None,
+            diagnostics=(
+                PreflightDiagnostic(
+                    category="package",
+                    code="OCR_PACKAGE_MISSING",
+                    message=f"Installed pro-ledin-ocr package could not be imported: {exc}",
+                    engine=config.engine,
+                    missing_component="pro-ledin-ocr",
+                    component_type="python-package",
+                ),
+            ),
+        )
+
+    ocr_version = getattr(ocr, "__version__", "unknown")
+    stale = [name for name in REQUIRED_OCR_ATTRIBUTES if not hasattr(ocr, name)]
+    if stale:
+        return PreflightResult(
+            config=None,
+            diagnostics=(
+                PreflightDiagnostic(
+                    category="package",
+                    code="OCR_PACKAGE_TOO_OLD",
+                    message=(
+                        f"Installed pro-ledin-ocr {ocr_version} is missing required API: "
+                        + ", ".join(stale)
+                    ),
+                    engine=config.engine,
+                    missing_component="pro-ledin-ocr>=0.5.1",
+                    missing_components=("pro-ledin-ocr>=0.5.1",),
+                    healthos_extra="pro-ledin-healthos",
+                    component_type="python-package",
+                ),
+            ),
+            ocr_version=ocr_version,
+        )
+
+    diagnostics: list[PreflightDiagnostic] = []
+    try:
+        engine_result = ocr.probe_engine_requirements(
+            config.engine,
+            vision_api_key=config.vision_api_key or "",
+            vision_model=config.vision_model or "",
+            paddle_vl_server_url=config.paddle_vl_server_url or "",
+            paddle_vl_model=config.paddle_vl_model or "",
+        )
+        pdf_result = ocr.probe_pdf_requirements()
+    except Exception as exc:
+        return PreflightResult(
+            config=None,
+            diagnostics=(
+                PreflightDiagnostic(
+                    category="package",
+                    code="OCR_PREFLIGHT_FAILED",
+                    message=f"OCR requirement probe failed: {exc}",
+                    engine=config.engine,
+                    missing_component="pro-ledin-ocr",
+                    healthos_extra="pro-ledin-healthos",
+                    component_type="python-package",
+                ),
+            ),
+            ocr_version=ocr_version,
+        )
+    if not engine_result.available:
+        diagnostics.append(requirement_diagnostic(engine_result))
+    elif config.engine == PADDLE_VL_ENGINE and config.paddle_vl_server_url:
+        service_diagnostic = probe_paddle_vl_service(config.paddle_vl_server_url)
+        if service_diagnostic is not None:
+            diagnostics.append(service_diagnostic)
+    # HealthOS always accepts PDF sources, so PDF render/text backends are a
+    # hard requirement regardless of the selected engine.
+    if not pdf_result.available:
+        diagnostics.append(requirement_diagnostic(pdf_result))
+    if diagnostics:
+        return PreflightResult(
+            config=None,
+            diagnostics=tuple(diagnostics),
+            ocr_version=ocr_version,
+            ocr_first_run_note=engine_result.first_run_note,
+        )
+    return PreflightResult(
+        config=config,
+        diagnostics=(),
+        ocr_version=ocr_version,
+        ocr_first_run_note=engine_result.first_run_note,
+    )
+
+
+def print_preflight_failure(result: PreflightResult) -> None:
+    print("HealthOS preflight failed:", file=sys.stderr)
+    for diagnostic in result.diagnostics:
+        print(f"  [{diagnostic.category}/{diagnostic.code}] {diagnostic.message}", file=sys.stderr)
+        if diagnostic.engine:
+            print(f"    Engine: {diagnostic.engine}", file=sys.stderr)
+        components = diagnostic.missing_components or (
+            (diagnostic.missing_component,) if diagnostic.missing_component else ()
+        )
+        if components:
+            separator = " or " if diagnostic.components_relation == "any" else ", "
+            label = "Missing (any one)" if diagnostic.components_relation == "any" else "Missing"
+            print(f"    {label}: {separator.join(components)}", file=sys.stderr)
+        if diagnostic.component_type == "configuration":
+            variables = [
+                CONFIG_COMPONENT_ENV.get(component, component) for component in components
+            ]
+            print(f"    Set environment variable: {', '.join(variables)}", file=sys.stderr)
+        elif diagnostic.component_type == "service":
+            print(
+                "    Start local service: mlx_vlm.server --host 127.0.0.1 --port 8111",
+                file=sys.stderr,
+            )
+        elif diagnostic.healthos_extra:
+            print(f"    Install extra: {diagnostic.healthos_extra}", file=sys.stderr)
+            if diagnostic.component_type == "binary-or-python-package":
+                print(
+                    "    Or install the equivalent platform system package.",
+                    file=sys.stderr,
+                )
+        elif diagnostic.component_type == "binary":
+            print("    Install as a platform system package.", file=sys.stderr)
+        elif diagnostic.component_type == "engine":
+            print(
+                "    Set AGENT_HEALTH_OCR_ENGINE to a supported engine: "
+                + ", ".join(sorted(SUPPORTED_OCR_ENGINES)),
+                file=sys.stderr,
+            )
+        if diagnostic.first_run_note:
+            print(f"    Note: {diagnostic.first_run_note}", file=sys.stderr)
+    print(f"  Python: {sys.executable}", file=sys.stderr)
+    print(
+        "  Next: resolve the listed requirements in this environment, then "
+        "rerun the original healthos command.",
+        file=sys.stderr,
+    )
+
+
+def print_doctor(result: PreflightResult) -> None:
+    config = result.config
+    if config is None:
+        raise RecognitionError("doctor called without a validated configuration")
+    print("HealthOS doctor: ready")
+    print(f"  source directories: {len(config.sources)}")
+    for source in config.sources:
+        print(f"  source: {source}")
+    print(f"  target: {config.target}")
+    print(f"  cache: {config.cache}")
+    print(f"  OCR engine: {config.engine}")
+    if config.engine == PADDLE_VL_ENGINE:
+        print(f"  PaddleOCR-VL server: {config.paddle_vl_server_url}")
+        print(f"  PaddleOCR-VL model: {config.paddle_vl_model}")
+    print(f"  OCR package: pro-ledin-ocr {result.ocr_version}")
+    if result.ocr_first_run_note:
+        print(f"  Note: {result.ocr_first_run_note}")
+    print(f"  Python: {sys.executable}")
 
 
 def ensure_write_path(path: Path, roots: Iterable[Path]) -> None:
@@ -339,95 +678,115 @@ def source_manifest(documents: list[SourceDocument]) -> dict[str, dict[str, Any]
     }
 
 
-_OCR_MODULES: dict[Path, ModuleType] = {}
-
-
-def load_ocr_module(script_path: Path) -> ModuleType:
-    """Import ocr.py as a library module, cached by resolved path.
-
-    ocr.py has no package structure, so it is loaded directly from its file
-    path via importlib instead of a normal `import` statement.
-    """
-    resolved = script_path.resolve()
-    module = _OCR_MODULES.get(resolved)
-    if module is not None:
-        return module
-    spec = importlib.util.spec_from_file_location(f"healthos_ocr_{resolved.stem}", resolved)
-    if spec is None or spec.loader is None:
-        raise RecognitionError(f"Could not load ocr module from: {resolved}")
-    module = importlib.util.module_from_spec(spec)
-    # Register before exec_module(): dataclasses on Python 3.14 resolve their
-    # own module via sys.modules[cls.__module__] during class creation, which
-    # crashes with AttributeError on None if the module isn't registered yet.
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    _OCR_MODULES[resolved] = module
-    return module
-
-
-def resolve_ocr_module(config: Config) -> ModuleType:
-    """Return the ocr module to use: the installed package, or an override file."""
-    if config.ocr_script is not None:
-        return load_ocr_module(config.ocr_script)
+def resolve_ocr_module() -> Any:
+    """Return the installed OCR package."""
     import pro.ledin.ocr as ocr
 
+    stale = [name for name in REQUIRED_OCR_ATTRIBUTES if not hasattr(ocr, name)]
+    if stale:
+        raise RecognitionError(
+            "Installed pro-ledin-ocr is missing required API: " + ", ".join(stale)
+        )
     return ocr
 
 
-def run_ocr(config: Config, document: SourceDocument) -> str:
-    ocr_module = resolve_ocr_module(config)
+def normalized_ocr_issues(pages: list[dict[str, Any]]) -> tuple[str, ...]:
+    issues: list[str] = []
+    for page in pages:
+        page_issues = page.get("issues")
+        if isinstance(page_issues, (list, tuple)):
+            issues.extend(str(issue) for issue in page_issues if str(issue).strip())
+        if page.get("flag") and not page_issues:
+            issues.append("ocr_review_recommended")
+    return tuple(dict.fromkeys(issues))
+
+
+def run_ocr(config: Config, document: SourceDocument) -> RecognitionResult:
+    ocr_module = resolve_ocr_module()
     options = ocr_module.RecognizeOptions(
         engine=config.engine,
         vision_api_url=config.vision_api_url or "",
         vision_api_key=config.vision_api_key or "",
         vision_model=config.vision_model or "",
+        paddle_vl_server_url=config.paddle_vl_server_url or "",
+        paddle_vl_model=config.paddle_vl_model or "",
         # Bounds the vision HTTP request via the openai SDK's own client
         # timeout. Local engines run in-process with no external kill switch
         # now that recognition is a library call rather than a subprocess.
         timeout=float(config.timeout),
+        # Progress logging only. The OCR capability dump is opt-in via
+        # Caps(report=True) and is never emitted per document.
+        verbose=config.verbose,
     )
     try:
         pages = ocr_module.recognize(document.path, options)
+    except ocr_module.OcrRequirementError as exc:
+        diagnostic = requirement_diagnostic(exc.result)
+        extra = f" Install extra: {diagnostic.healthos_extra}." if diagnostic.healthos_extra else ""
+        note = f" Note: {diagnostic.first_run_note}" if diagnostic.first_run_note else ""
+        missing = ", ".join(diagnostic.missing_components) or str(
+            diagnostic.missing_component
+        )
+        raise RecognitionError(
+            f"ocr requirement failed [{diagnostic.code}]: missing "
+            f"{missing}.{extra}{note}"
+        ) from exc
     except Exception as exc:
         raise RecognitionError(f"ocr recognition failed: {exc}") from exc
     markdown = ocr_module.to_markdown(pages, document.path.name)
     if not markdown.strip():
         raise RecognitionError("ocr recognition produced empty output")
-    return markdown
+    issues = list(normalized_ocr_issues(pages))
+    issues.extend(validate_markdown(markdown))
+    return RecognitionResult(markdown, tuple(dict.fromkeys(issues)))
 
 
 def cache_path_for(config: Config, document: SourceDocument) -> Path:
     return config.cache / "responses" / document.sha256 / f"{config.profile_hash}.json"
 
 
-def read_cached_response(path: Path) -> tuple[str, str]:
+def read_cached_response(path: Path) -> tuple[RecognitionResult, str]:
     try:
         cached = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(cached, dict):
+            raise TypeError("cache response must be an object")
+        version = cached.get("version", 1)
         markdown = cached["markdown"]
+        raw_issues = cached.get("issues", [])
         recognized_at = cached["recognized_at"]
     except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
         raise RecognitionError(f"invalid cache response at {path}: {exc}") from exc
-    if not isinstance(markdown, str) or not isinstance(recognized_at, str):
+    if version not in {1, CACHE_RESPONSE_VERSION}:
+        raise RecognitionError(f"invalid cache response at {path}: unsupported version {version}")
+    if (not isinstance(markdown, str) or not isinstance(recognized_at, str)
+            or not isinstance(raw_issues, list)
+            or not all(isinstance(issue, str) for issue in raw_issues)):
         raise RecognitionError(f"invalid cache response at {path}: wrong value types")
-    return markdown, recognized_at
+    issues = tuple(dict.fromkeys([*raw_issues, *validate_markdown(markdown)]))
+    return RecognitionResult(markdown, issues), recognized_at
 
 
 def recognize_document(
     config: Config, document: SourceDocument, force_ocr: bool = False
-) -> tuple[str, bool, str]:
+) -> tuple[RecognitionResult, bool, str]:
     cache_path = cache_path_for(config, document)
     if cache_path.exists() and not force_ocr:
-        markdown, recognized_at = read_cached_response(cache_path)
-        return markdown, True, recognized_at
-    markdown = run_ocr(config, document)
+        result, recognized_at = read_cached_response(cache_path)
+        return result, True, recognized_at
+    result = run_ocr(config, document)
     recognized_at = dt.datetime.now(dt.timezone.utc).date().isoformat()
-    cached = {"markdown": markdown, "recognized_at": recognized_at}
+    cached = {
+        "version": CACHE_RESPONSE_VERSION,
+        "markdown": result.markdown,
+        "issues": list(result.issues),
+        "recognized_at": recognized_at,
+    }
     atomic_write(
         cache_path,
         json.dumps(cached, ensure_ascii=False, indent=2) + "\n",
         [config.cache],
     )
-    return markdown, False, recognized_at
+    return result, False, recognized_at
 
 
 def validate_markdown(markdown: str) -> list[str]:
@@ -533,6 +892,7 @@ def build_markdown(
         "source_type": document.path.suffix.lower().lstrip("."),
         "engine": config.engine,
         "vision_model": config.vision_model,
+        "paddle_vl_model": config.paddle_vl_model,
         "healthos_version": VERSION,
         "profile_ignored": list(config.profile_ignored),
         "profile_sha256": config.profile_hash,
@@ -675,19 +1035,21 @@ def inspect_state(config: Config, documents: list[SourceDocument]) -> Inspection
             claimed_sha = claimed_outputs.get(output_key)
         claimed_outputs[output_key] = document.sha256
         cached_markdown: str | None = None
+        cached_issues: tuple[str, ...] = ()
         recognized_at: str | None = None
         rendered_cache: str | None = None
         cache_error: str | None = None
         if cache_path.exists():
             try:
-                cached_markdown, recognized_at = read_cached_response(cache_path)
-                issues = validate_markdown(cached_markdown)
+                cached_result, recognized_at = read_cached_response(cache_path)
+                cached_markdown = cached_result.markdown
+                cached_issues = cached_result.issues
                 rendered_cache = build_markdown(
                     config,
                     document,
                     cached_markdown,
-                    "failed" if issues else "recognized",
-                    issues,
+                    "failed" if cached_issues else "recognized",
+                    list(cached_issues),
                     recognized_at,
                 )
             except RecognitionError as exc:
@@ -705,6 +1067,7 @@ def inspect_state(config: Config, documents: list[SourceDocument]) -> Inspection
                 output_path=output_path,
                 manifest_entry=entry,
                 cached_markdown=cached_markdown,
+                cached_issues=cached_issues,
                 recognized_at=recognized_at,
                 rendered_cache=rendered_cache,
                 cache_error=cache_error,
@@ -849,7 +1212,13 @@ def process(
 
         action = planned_action(item, local_force_ocr, local_force_overwrite)
         stats[action] = stats.get(action, 0) + 1
-        print(f"[{index}/{len(items)}] {item.document.relative}: {action}", flush=True)
+        # Keep lifecycle progress on the same flushed stream as OCR logs so a
+        # piped agent run sees the file header before model/page progress.
+        print(
+            f"[{index}/{len(items)}] {item.document.relative}: {action}",
+            file=sys.stderr,
+            flush=True,
+        )
         if dry_run:
             if action == "invalid-cache":
                 stats["failures"] += 1
@@ -867,16 +1236,15 @@ def process(
             break
         try:
             if action in {"ocr", "re-ocr"}:
-                markdown, _, recognized_at = recognize_document(
+                result, _, recognized_at = recognize_document(
                     config, item.document, force_ocr=True
                 )
-                issues = validate_markdown(markdown)
                 rendered = build_markdown(
                     config,
                     item.document,
-                    markdown,
-                    "failed" if issues else "recognized",
-                    issues,
+                    result.markdown,
+                    "failed" if result.issues else "recognized",
+                    list(result.issues),
                     recognized_at,
                 )
                 atomic_write(item.output_path, rendered, [config.target])
@@ -1089,7 +1457,7 @@ def main(argv: list[str] | None = None) -> int:
         "command",
         nargs="?",
         default="index",
-        choices=["index", "check", "prune"],
+        choices=["index", "check", "prune", "doctor"],
         help="Command to run (default: index — mirror recognized documents into target)",
     )
     parser.add_argument("--force-ocr", action="store_true", help="Run OCR even when a cache response exists")
@@ -1097,9 +1465,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Report planned actions without writes or OCR")
     parser.add_argument("--single-file", help="Process one absolute or source-relative file")
     parser.add_argument("--ignore-profile", help="Comma-separated profile fields excluded from cache hashing")
+    parser.add_argument("--quiet", action="store_true", help="Suppress live OCR progress logging")
     args = parser.parse_args(argv)
     try:
-        config = load_config(ignore_profile=args.ignore_profile)
+        preflight = run_preflight(
+            ignore_profile=args.ignore_profile, verbose=not args.quiet
+        )
+        if not preflight.ok:
+            print_preflight_failure(preflight)
+            return 2
+        config = preflight.config
+        if config is None:
+            raise RecognitionError("preflight returned no configuration")
+        if args.command == "doctor":
+            if args.force_ocr or args.force_overwrite or args.dry_run or args.single_file:
+                raise RecognitionError("doctor accepts only --ignore-profile")
+            print_doctor(preflight)
+            return 0
         if args.command == "check":
             if args.force_ocr or args.force_overwrite or args.dry_run or args.single_file:
                 raise RecognitionError("check does not accept index/prune options")

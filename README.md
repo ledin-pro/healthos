@@ -19,6 +19,7 @@ pip install pro-ledin-healthos            # pulls in pro-ledin-ocr
 pip install "pro-ledin-healthos[vision]"  # + OpenAI-compatible vision engine
 pip install "pro-ledin-healthos[easyocr]" # + EasyOCR
 pip install "pro-ledin-healthos[paddle]"  # + PaddleOCR
+pip install "pro-ledin-healthos[paddle-vl]" # + PaddleOCR-VL parser client
 ```
 
 System binaries `poppler` and `tesseract` are required for the local OCR path.
@@ -38,6 +39,11 @@ export AGENT_HEALTH_CACHE_IGNORE_PROFILE=healthos_version  # optional; default
 export AGENT_HEALTH_VISION_API_URL=http://127.0.0.1:1234/v1
 export AGENT_HEALTH_VISION_API_KEY=token
 export AGENT_HEALTH_VISION_MODEL=model-name
+
+# Local structured OCR on Apple Silicon:
+export AGENT_HEALTH_OCR_ENGINE=paddleocr-vl-mlx
+export AGENT_HEALTH_PADDLE_VL_SERVER_URL=http://127.0.0.1:8111/
+export AGENT_HEALTH_PADDLE_VL_MODEL=PaddlePaddle/PaddleOCR-VL-1.6
 ```
 
 Never store real credentials in tracked files.
@@ -47,6 +53,11 @@ Use it only with explicit user consent and an endpoint whose access, retention,
 training, and deletion policies are acceptable for protected health information.
 Leave `AGENT_HEALTH_VISION_API_URL` unset only when intentionally using OpenAI's
 default endpoint.
+
+For `paddleocr-vl-mlx`, first validate direct `PaddleOCRVL` inference, then start
+the VLM-only backend with `mlx_vlm.server --host 127.0.0.1 --port 8111`. HealthOS
+uses the full PaddleOCR-VL layout pipeline and rejects non-loopback service URLs.
+Shared preflight also verifies that configured loopback port is reachable.
 
 ### Upgrade from 0.6
 
@@ -59,16 +70,28 @@ default endpoint.
 ## Run
 
 ```bash
+healthos doctor                        # validate config and OCR dependencies
 healthos index                         # recognize misses; preserve existing files
 healthos index --dry-run               # preview index actions
 healthos index --force-ocr             # refresh OCR where overwrite is safe
 healthos index --force-overwrite       # restore existing output from cache
 healthos index --force-ocr --force-overwrite
 healthos index --single-file scans/report.pdf
+healthos index --quiet                   # suppress live OCR progress
 healthos check                         # verify source/cache/output/manifest state
 healthos prune --dry-run               # preview orphan cleanup
 healthos prune                         # remove orphan cache and generated output
 ```
+
+Every command runs the same preflight before inspecting documents, reading the
+cache, invoking OCR, or writing files. Missing dependencies identify the engine,
+component, HealthOS/OCR extra or system binary, and Python environment. Because
+PDF is a supported source type, preflight also requires either Poppler
+(`pdftoppm` and `pdftotext`) or PyMuPDF. HealthOS never installs packages
+automatically.
+
+EasyOCR and PaddleOCR may download models on first use. HealthOS enables live
+OCR progress so model loading and page processing do not appear hung.
 
 Cache hits with existing matching output are skipped. Changed output is treated
 as a user edit and preserved. `--force-ocr` alone does not overwrite it;
@@ -78,9 +101,7 @@ The cache profile hashes OCR-affecting settings. `healthos_version` remains in
 profile metadata but is ignored by default. Override the ignored fields with
 `AGENT_HEALTH_CACHE_IGNORE_PROFILE` or `--ignore-profile`.
 
-By default HealthOS imports the installed `pro-ledin-ocr` package. Set
-`AGENT_HEALTH_OCR_SCRIPT=/path/to/ocr.py` to load an alternative
-`ocr.py`-shaped module from a file instead (importlib escape hatch).
+HealthOS always imports the installed `pro-ledin-ocr` package.
 
 ## Development
 
