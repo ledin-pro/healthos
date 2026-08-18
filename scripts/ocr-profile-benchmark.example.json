@@ -1,0 +1,116 @@
+{
+  "source_dir": "../benchmark-input",
+  "run_root": "../benchmark-reports",
+  "healthos_bin": "healthos",
+  "omlx_python": "python3",
+  "omlx_settings_path": "~/.omlx/settings.json",
+  "omlx_api": "http://127.0.0.1:8000",
+  "litellm_api": "http://127.0.0.1:4000",
+  "litellm_api_key_env": "LITELLM_API_KEY",
+  "pdftoppm_bin": "pdftoppm",
+  "pdfseparate_bin": "pdfseparate",
+  "healthos_ocr_timeout_seconds": 900,
+  "http_timeout_seconds": 60,
+  "profile_exposure_poll_attempts": 30,
+  "judge_attempts": 5,
+  "judge_retry_delay_seconds": 5,
+  "targets": [
+    {
+      "kind": "omlx",
+      "model": "deepsweet--Qwen3.6-35B-A3B-MLX-VL-oQ8-FP16",
+      "slug": "deepsweet-qwen3-6-35b-a3b-mlx-vl-oq8-fp16"
+    },
+    {
+      "kind": "omlx",
+      "model": "mlx-community--Qwen3.6-27B-8bit",
+      "slug": "qwen3-6-27b-8bit"
+    },
+    {
+      "kind": "gpt",
+      "model": "gpt-5.6-terra-ocr",
+      "slug": "gpt-5-6-terra-ocr"
+    },
+    {
+      "kind": "omlx",
+      "model": "Jundot--Qwen3.6-35B-A3B-oQ4e-mtp",
+      "slug": "jundot-qwen3-6-35b-a3b-oq4e-mtp"
+    },
+    {
+      "kind": "gpt",
+      "model": "gpt-5.6-luna-ocr",
+      "slug": "gpt-5-6-luna-ocr"
+    },
+    {
+      "kind": "omlx",
+      "model": "Jundot--Qwen3.6-27B-oQ4-mtp",
+      "slug": "jundot-qwen3-6-27b-oq4-mtp"
+    },
+    {
+      "kind": "omlx",
+      "model": "mlx-community--Qwen3.6-35B-A3B-4bit",
+      "slug": "qwen3-6-35b-a3b-4bit"
+    },
+    {
+      "kind": "omlx",
+      "model": "mlx-community--Qwen3.6-27B-4bit",
+      "slug": "qwen3-6-27b-4bit"
+    },
+    {
+      "kind": "omlx",
+      "model": "Jundot--Qwen3.6-27B-oQ4e-mtp",
+      "slug": "jundot-qwen3-6-27b-oq4e-mtp"
+    },
+    {
+      "kind": "omlx",
+      "model": "scottlowry--Qwen3.8-27B-oQ4e-fp16-mtp",
+      "slug": "scottlowry-qwen3-8-27b-oq4e-fp16-mtp"
+    },
+    {
+      "kind": "omlx",
+      "model": "Qwen3.6-35B-A3B-oQ5e",
+      "slug": "qwen3-6-35b-a3b-oq5e"
+    },
+    {
+      "kind": "omlx",
+      "model": "Qwen3.6-35B-A3B-oQ4-fp16-mtp",
+      "slug": "qwen3-6-35b-a3b-oq4-fp16-mtp"
+    },
+    {
+      "kind": "omlx",
+      "model": "Qwen3.6-35B-A3B-oQ5e-mtp",
+      "slug": "qwen3-6-35b-a3b-oq5e-mtp"
+    },
+    {
+      "kind": "omlx",
+      "model": "Qwen3.6-35B-A3B-oQ5e-fp16-mtp",
+      "slug": "qwen3-6-35b-a3b-oq5e-fp16-mtp"
+    },
+    {
+      "kind": "omlx",
+      "model": "Qwen3.8-27B-oQ5e-fp16-mtp",
+      "slug": "qwen3-8-27b-oq5e-fp16-mtp"
+    },
+    {
+      "kind": "gpt",
+      "model": "gpt-5.6-sol-ocr",
+      "slug": "gpt-5-6-sol-ocr"
+    }
+  ],
+  "profile_settings": {
+    "enable_thinking": false,
+    "thinking_budget_enabled": false,
+    "temperature": 0,
+    "top_p": 1,
+    "top_k": 0,
+    "min_p": 0,
+    "repetition_penalty": 1,
+    "presence_penalty": 0,
+    "max_tokens": 4096
+  },
+  "judge": {
+    "model": "gpt-5.6-sol",
+    "temperature": 1,
+    "reasoning_effort": "high",
+    "max_tokens": 4096
+  }
+}
