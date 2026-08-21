@@ -32,8 +32,7 @@ is a separate future phase; this command only recognizes and mirrors.
 ## Installation
 
 ```bash
-pip install pro-ledin-healthos            # pulls in pro-ledin-ocr
-pip install "pro-ledin-healthos[vision]"  # + OpenAI-compatible vision engine
+pip install pro-ledin-healthos             # pulls in pro-ledin-ocr and OpenAI-compatible vision support
 pip install "pro-ledin-healthos[easyocr]" # + EasyOCR
 pip install "pro-ledin-healthos[paddle]"  # + PaddleOCR
 pip install "pro-ledin-healthos[paddle-vl]" # + PaddleOCR-VL parser client

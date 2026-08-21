@@ -27,7 +27,7 @@ from typing import Any, Iterable
 from urllib.parse import urlparse
 
 
-VERSION = "0.7.2"
+VERSION = "0.7.3"
 OCR_OUTPUT_SCHEMA_VERSION = 3
 CACHE_RESPONSE_VERSION = 2
 SUPPORTED_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png"}
