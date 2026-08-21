@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pro-ledin-healthos"
-version = "0.7.1"
+version = "0.7.2"
 description = "Recognize a family medical archive into tracked Obsidian Markdown, delegating OCR to pro-ledin-ocr."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -24,15 +24,15 @@ classifiers = [
     "Topic :: Text Processing :: Markup :: Markdown",
 ]
 dependencies = [
-    "pro-ledin-ocr>=0.5.1,<0.6",
+    "pro-ledin-ocr>=0.6.0,<0.7",
     "PyYAML>=6.0",
 ]
 
 [project.optional-dependencies]
-vision = ["pro-ledin-ocr[vision]>=0.5.1,<0.6"]
-easyocr = ["pro-ledin-ocr[easyocr]>=0.5.1,<0.6"]
-paddle = ["pro-ledin-ocr[paddle]>=0.5.1,<0.6"]
-paddle-vl = ["pro-ledin-ocr[paddle-vl]>=0.5.1,<0.6"]
+vision = ["pro-ledin-ocr[vision]>=0.6.0,<0.7"]
+easyocr = ["pro-ledin-ocr[easyocr]>=0.6.0,<0.7"]
+paddle = ["pro-ledin-ocr[paddle]>=0.6.0,<0.7"]
+paddle-vl = ["pro-ledin-ocr[paddle-vl]>=0.6.0,<0.7"]
 dev = ["pytest>=8.0", "PyYAML>=6.0"]
 
 [project.scripts]

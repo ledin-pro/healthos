@@ -10,7 +10,6 @@ import os
 import re
 import signal
 import subprocess
-import sys
 import time
 import urllib.error
 import urllib.parse
@@ -48,34 +47,39 @@ class ApiError(RuntimeError):
     pass
 
 
-def read_litellm_key(environment_name: str) -> str:
+def read_api_key(environment_name: str) -> str:
     value = os.environ.get(environment_name)
     if not value:
-        raise RuntimeError(f"LiteLLM API key environment variable is not set: {environment_name}")
+        raise RuntimeError(f"API key environment variable is not set: {environment_name}")
     return value
 
 
-def create_admin_session(python_executable: str, settings_path: Path) -> str:
-    code = """
-import json
-import os
-from pathlib import Path
-from itsdangerous import URLSafeTimedSerializer
-settings = json.loads(Path(os.environ['OMLX_SETTINGS_PATH']).read_text())
-print(URLSafeTimedSerializer(settings['auth']['secret_key']).dumps({'admin': True, 'remember': True}))
-"""
-    process_env = os.environ.copy()
-    process_env["OMLX_SETTINGS_PATH"] = str(settings_path)
-    result = subprocess.run(
-        [python_executable, "-c", code],
-        env=process_env,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode:
-        raise RuntimeError("Could not create the local oMLX admin session")
-    return result.stdout.strip()
+def http_json_with_headers(
+    url: str,
+    *,
+    method: str = "GET",
+    payload: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: int = 60,
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+    body = None
+    request_headers = dict(headers or {})
+    if payload is not None:
+        body = json.dumps(payload, ensure_ascii=False).encode()
+        request_headers.setdefault("Content-Type", "application/json")
+    request = urllib.request.Request(url, data=body, headers=request_headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read()
+            return (
+                json.loads(body) if body else {},
+                {key.lower(): value for key, value in response.headers.items()},
+            )
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode(errors="replace")[:500]
+        raise ApiError(f"HTTP {error.code} {url}: {detail}") from error
+    except urllib.error.URLError as error:
+        raise ApiError(f"Request failed {url}: {error.reason}") from error
 
 
 def http_json(
@@ -86,25 +90,47 @@ def http_json(
     headers: dict[str, str] | None = None,
     timeout: int = 60,
 ) -> dict[str, Any]:
-    body = None
-    request_headers = dict(headers or {})
-    if payload is not None:
-        body = json.dumps(payload, ensure_ascii=False).encode()
-        request_headers.setdefault("Content-Type", "application/json")
-    request = urllib.request.Request(url, data=body, headers=request_headers, method=method)
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            body = response.read()
-            return json.loads(body) if body else {}
-    except urllib.error.HTTPError as error:
-        detail = error.read().decode(errors="replace")[:500]
-        raise ApiError(f"HTTP {error.code} {url}: {detail}") from error
-    except urllib.error.URLError as error:
-        raise ApiError(f"Request failed {url}: {error.reason}") from error
+    response, _ = http_json_with_headers(
+        url,
+        method=method,
+        payload=payload,
+        headers=headers,
+        timeout=timeout,
+    )
+    return response
+
+
+def login_admin_session(api_url: str, api_key: str, timeout: int) -> str:
+    response, headers = http_json_with_headers(
+        f"{api_url}/admin/api/login",
+        method="POST",
+        payload={"api_key": api_key, "remember": True},
+        timeout=timeout,
+    )
+    if response.get("success") is not True:
+        raise RuntimeError(f"oMLX admin login failed: {response}")
+    set_cookie = headers.get("set-cookie", "")
+    match = re.search(r"omlx_admin_session=([^;]+)", set_cookie)
+    if not match:
+        raise RuntimeError("oMLX admin login did not return an admin session cookie")
+    return match.group(1)
 
 
 def count_outputs(path: Path) -> int:
     return len(list(path.glob("*.md")))
+
+
+def successful_judge_rows(summary_path: Path, expected_documents: int) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    columns = ("profile", "model", "kind", "result", "elapsed", "documents", "profile_name", "exposed", "cleanup")
+    for line in summary_path.read_text().splitlines()[1:]:
+        values = line.split("\t")
+        if len(values) < len(columns):
+            continue
+        row = dict(zip(columns, values))
+        if row["result"] == "ok" and row["documents"] == str(expected_documents):
+            rows.append(row)
+    return rows
 
 
 def page_map(markdown: str) -> dict[int, str]:
@@ -181,9 +207,8 @@ def normalize_config(raw: dict[str, Any], base_dir: Path) -> dict[str, Any]:
         "source_dir": str(resolve_path(source_dir, base_dir)),
         "run_root": str(resolve_path(raw.get("run_root", "ocr-bench-report"), base_dir)),
         "healthos_bin": resolve_command(str(raw.get("healthos_bin", "healthos")), base_dir),
-        "omlx_python": resolve_command(str(raw.get("omlx_python", sys.executable)), base_dir),
-        "omlx_settings_path": str(resolve_path(raw.get("omlx_settings_path", "~/.omlx/settings.json"), base_dir)),
         "omlx_api": str(raw.get("omlx_api", "http://127.0.0.1:8000")).rstrip("/"),
+        "omlx_api_key_env": str(raw.get("omlx_api_key_env", "OMLX_API_KEY")),
         "litellm_api": str(raw.get("litellm_api", "http://127.0.0.1:4000")).rstrip("/"),
         "litellm_api_key_env": str(raw.get("litellm_api_key_env", "LITELLM_API_KEY")),
         "pdftoppm_bin": resolve_command(str(raw.get("pdftoppm_bin", "pdftoppm")), base_dir),
@@ -295,10 +320,9 @@ class Benchmark:
         self.profile_settings = dict(self.config["profile_settings"])
         self.judge_settings = dict(self.config["judge"])
         self.omlx_api = self.config["omlx_api"]
+        self.omlx_api_key = ""
         self.litellm_api = self.config["litellm_api"]
         self.healthos_bin = self.config["healthos_bin"]
-        self.omlx_python = self.config["omlx_python"]
-        self.omlx_settings_path = Path(self.config["omlx_settings_path"])
         self.pdftoppm_bin = self.config["pdftoppm_bin"]
         self.pdfseparate_bin = self.config["pdfseparate_bin"]
         self.http_timeout = self.config["http_timeout_seconds"]
@@ -308,8 +332,12 @@ class Benchmark:
         self.judge_retry_delay = self.config["judge_retry_delay_seconds"]
         has_omlx = any(target[0] == "omlx" for target in self.config["targets"])
         needs_litellm = not self.skip_judge or any(target[0] == "gpt" for target in self.config["targets"])
-        self.admin_session = create_admin_session(self.omlx_python, self.omlx_settings_path) if has_omlx else ""
-        self.litellm_key = read_litellm_key(self.config["litellm_api_key_env"]) if needs_litellm else ""
+        if has_omlx:
+            self.omlx_api_key = read_api_key(self.config["omlx_api_key_env"])
+            self.admin_session = login_admin_session(self.omlx_api, self.omlx_api_key, self.http_timeout)
+        else:
+            self.admin_session = ""
+        self.litellm_key = read_api_key(self.config["litellm_api_key_env"]) if needs_litellm else ""
         if not self.summary_path.exists() or self.summary_path.stat().st_size == 0:
             self.summary_path.write_text(
                 "profile\tmodel\tkind\tresult\telapsed_seconds\toutput_documents\tprofile_name\texposed_model\tcleanup\n"
@@ -398,7 +426,7 @@ class Benchmark:
     def profile_is_exposed(self, exposed_model: str) -> bool:
         models = http_json(
             f"{self.omlx_api}/v1/models",
-            headers={"Authorization": "Bearer not-needed"},
+            headers={"Authorization": f"Bearer {self.omlx_api_key}"},
             timeout=self.http_timeout,
         )
         return any(model.get("id") == exposed_model for model in models.get("data", []))
@@ -513,7 +541,7 @@ class Benchmark:
             model=model,
             kind="omlx",
             endpoint=self.omlx_api,
-            api_key="not-needed",
+            api_key=self.omlx_api_key,
             exposed_model=exposed_model,
             profile_name=profile_name,
         )
@@ -549,12 +577,8 @@ class Benchmark:
         judge_summary_tsv = self.run_root / "judge-summary.tsv"
         errors_path.write_text("profile\tdocument\tpage\terror\n")
         pages = self.render_pages()
-        rows = []
-        for line in self.summary_path.read_text().splitlines()[1:]:
-            values = line.split("\t")
-            row = dict(zip(("profile", "model", "kind", "result", "elapsed", "documents", "profile_name", "exposed", "cleanup"), values))
-            if row["result"] == "ok" and row["documents"] == str(len(pages)):
-                rows.append(row)
+        expected_documents = len({item["document"] for item in pages})
+        rows = successful_judge_rows(self.summary_path, expected_documents)
         aggregate: dict[str, Any] = {}
         with judge_log.open("a") as log_stream:
             for row in rows:
@@ -710,10 +734,12 @@ def main() -> int:
         config["only_model"] = args.only_model
         config["page_selectors"] = args.page
         config["skip_judge"] = args.skip_judge
-        run_root.mkdir(parents=True, exist_ok=True)
-        write_run_config(run_root, config)
+        skip_judge = args.skip_judge
 
     benchmark = Benchmark(run_root, skip_judge, resume=resume, source_dir=source_dir, config=config)
+
+    if not resume:
+        write_run_config(run_root, config)
 
     if not resume and args.page:
         source_dir.mkdir(parents=True, exist_ok=True)

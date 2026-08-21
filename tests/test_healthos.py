@@ -365,7 +365,7 @@ def test_preflight_reports_stale_ocr_api(workspace, monkeypatch, capsys):
     captured = capsys.readouterr().err
     assert "OCR_PACKAGE_TOO_OLD" in captured
     assert "probe_pdf_requirements" in captured
-    assert "pro-ledin-ocr>=0.5.1" in captured
+    assert "pro-ledin-ocr>=0.6.0" in captured
 
 
 @pytest.mark.parametrize("command", ["index", "check", "prune"])

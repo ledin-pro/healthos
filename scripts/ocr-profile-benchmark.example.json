@@ -2,9 +2,8 @@
   "source_dir": "../benchmark-input",
   "run_root": "../benchmark-reports",
   "healthos_bin": "healthos",
-  "omlx_python": "python3",
-  "omlx_settings_path": "~/.omlx/settings.json",
   "omlx_api": "http://127.0.0.1:8000",
+  "omlx_api_key_env": "OMLX_API_KEY",
   "litellm_api": "http://127.0.0.1:4000",
   "litellm_api_key_env": "LITELLM_API_KEY",
   "pdftoppm_bin": "pdftoppm",
@@ -52,6 +51,11 @@
     },
     {
       "kind": "omlx",
+      "model": "Qwen3.6-35B-A3B-4bit-fp16",
+      "slug": "qwen3-6-35b-a3b-4bit-fp16"
+    },
+    {
+      "kind": "omlx",
       "model": "mlx-community--Qwen3.6-27B-4bit",
       "slug": "qwen3-6-27b-4bit"
     },
@@ -89,6 +93,11 @@
       "kind": "omlx",
       "model": "Qwen3.8-27B-oQ5e-fp16-mtp",
       "slug": "qwen3-8-27b-oq5e-fp16-mtp"
+    },
+    {
+      "kind": "omlx",
+      "model": "Qwen3.8-27B-4bit-fp16",
+      "slug": "qwen3-8-27b-4bit-fp16"
     },
     {
       "kind": "gpt",

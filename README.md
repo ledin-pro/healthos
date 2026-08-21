@@ -129,7 +129,8 @@ paths or a built-in model list. Start from
 services, credentials, and `targets`, then run:
 
 ```bash
-export LITELLM_API_KEY=your-key
+export OMLX_API_KEY=your-omlx-key
+export LITELLM_API_KEY=your-litellm-key
 python scripts/ocr-profile-benchmark.py --config path/to/ocr-profile-benchmark.json
 ```
 

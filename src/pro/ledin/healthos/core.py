@@ -27,7 +27,7 @@ from typing import Any, Iterable
 from urllib.parse import urlparse
 
 
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 OCR_OUTPUT_SCHEMA_VERSION = 3
 CACHE_RESPONSE_VERSION = 2
 SUPPORTED_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png"}
@@ -488,8 +488,8 @@ def run_preflight(
                         + ", ".join(stale)
                     ),
                     engine=config.engine,
-                    missing_component="pro-ledin-ocr>=0.5.1",
-                    missing_components=("pro-ledin-ocr>=0.5.1",),
+                    missing_component="pro-ledin-ocr>=0.6.0",
+                    missing_components=("pro-ledin-ocr>=0.6.0",),
                     healthos_extra="pro-ledin-healthos",
                     component_type="python-package",
                 ),
