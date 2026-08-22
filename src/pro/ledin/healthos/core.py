@@ -27,7 +27,7 @@ from typing import Any, Iterable
 from urllib.parse import urlparse
 
 
-VERSION = "0.7.3"
+VERSION = "0.7.5"
 OCR_OUTPUT_SCHEMA_VERSION = 3
 CACHE_RESPONSE_VERSION = 2
 SUPPORTED_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png"}
@@ -1237,14 +1237,14 @@ def process(
         if action == "invalid-cache":
             print(f"Error: {item.document.relative}: {item.cache_error}", file=sys.stderr)
             stats["failures"] += 1
-            break
+            continue
         if action == "conflict":
             print(
                 f"Conflict: preserving existing output at {item.output_path}; "
                 "use --force-overwrite to replace it",
                 file=sys.stderr,
             )
-            break
+            continue
         try:
             if action in {"ocr", "re-ocr"}:
                 result, _, recognized_at = recognize_document(
@@ -1291,16 +1291,17 @@ def process(
         except Exception as exc:
             print(f"Error: {item.document.relative}: {exc}", file=sys.stderr)
             stats["failures"] += 1
-            break
+            continue
 
     after_source_manifest = source_manifest(scan_sources(config.sources))
     if before_source_manifest != after_source_manifest:
         raise RecognitionError("Source manifest changed during processing")
-    if not dry_run and stats["failures"] == 0:
+    if not dry_run:
         write_manifest(config, entries)
-        for path in superseded_cache_paths:
-            ensure_write_path(path, [config.cache])
-            path.unlink(missing_ok=True)
+        if stats["failures"] == 0:
+            for path in superseded_cache_paths:
+                ensure_write_path(path, [config.cache])
+                path.unlink(missing_ok=True)
     print_index_stats(stats, dry_run)
     print(f"Profile: {config.profile_hash}")
     return 1 if stats["failures"] or (stats.get("conflict", 0) and not dry_run) else 0

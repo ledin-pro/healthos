@@ -436,21 +436,27 @@ def test_run_ocr_wraps_ocr_module_errors(workspace, monkeypatch):
         MODULE.run_ocr(config, document)
 
 
-def test_main_stops_and_reports_stderr_on_recognition_error(workspace, monkeypatch, capsys):
+def test_main_continues_and_reports_stderr_on_recognition_error(
+    workspace, monkeypatch, capsys
+):
     source, target, _, _ = workspace
-    (source / "child.png").write_bytes(PNG_1X1)
+    (source / "a-child.png").write_bytes(PNG_1X1)
+    (source / "b-adult.png").write_bytes(PNG_1X1 + b"b")
     import pro.ledin.ocr as ocr
 
-    def fail(path, options=None):
-        raise ocr.OcrError("boom")
+    def fail_first(path, options=None):
+        if Path(path).name == "a-child.png":
+            raise ocr.OcrError("boom")
+        return fake_recognize(path, options)
 
-    monkeypatch.setattr(ocr, "recognize", fail)
+    monkeypatch.setattr(ocr, "recognize", fail_first)
 
     assert MODULE.main([]) == 1
 
     captured = capsys.readouterr()
-    assert "Error: child.png: ocr recognition failed: boom" in captured.err
-    assert not (target / "child.md").exists()
+    assert "Error: a-child.png: ocr recognition failed: boom" in captured.err
+    assert not (target / "a-child.md").exists()
+    assert (target / "b-adult.md").exists()
 
 
 def test_ocr_timeout_is_optional_and_defaults(workspace, monkeypatch):
@@ -1028,18 +1034,19 @@ def test_manifest_rejects_wrong_value_types(workspace):
     assert MODULE.main(["index"]) == 2
 
 
-def test_conflict_stops_before_later_ocr(workspace):
+def test_conflict_continues_to_later_ocr(workspace):
     source, target, _, log = workspace
     (source / "a.png").write_bytes(PNG_1X1)
     (source / "b.png").write_bytes(PNG_1X1 + b"b")
     (target / "a.md").write_text("manual\n", encoding="utf-8")
 
     assert MODULE.main(["index"]) == 1
-    assert ocr_calls(log) == []
-    assert not (target / "b.md").exists()
+    assert len(ocr_calls(log)) == 1
+    assert ocr_calls(log)[0].endswith("/b.png|tesseract||")
+    assert (target / "b.md").exists()
 
 
-def test_superseded_cache_deletion_waits_for_success(workspace, monkeypatch):
+def test_partial_run_preserves_superseded_cache(workspace, monkeypatch):
     source, _, cache, _ = workspace
     (source / "a.png").write_bytes(PNG_1X1)
     (source / "b.png").write_bytes(PNG_1X1 + b"b")
@@ -1059,4 +1066,6 @@ def test_superseded_cache_deletion_waits_for_success(workspace, monkeypatch):
 
     assert MODULE.main(["index", "--force-ocr", "--force-overwrite"]) == 1
     assert all(path.exists() for path in old_cache_files)
-    assert (cache / "manifest.json").read_bytes() == old_manifest
+    assert (cache / "manifest.json").read_bytes() != old_manifest
+    manifest = json.loads((cache / "manifest.json").read_text(encoding="utf-8"))
+    assert len(manifest["entries"]) == 2

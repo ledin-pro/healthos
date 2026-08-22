@@ -311,12 +311,15 @@ treated as manual additions and are never removed by `prune`.
 - Missing or invalid environment: stop before processing.
 - Changed source during processing: fail after reporting source-manifest drift.
 - `ocr.recognize()` failure (`OcrError` or otherwise) or empty output: print
-  the error to stderr and stop immediately — no partial output is written for
-  that run.
+  the error to stderr, skip that document, and continue with the remaining
+  documents. Successful documents and their manifest entries are preserved;
+  the command returns non-zero when any document failed.
+- Invalid cache entries: report the document-specific error, skip the document,
+  and continue; the command returns non-zero.
 - Cache hit: skip OCR and preserve existing output. If output differs from the
   cached rendering, report conflict and preserve the user-edited file.
-- Cache miss with existing output: preserve it and report conflict unless
-  `--force-overwrite` is provided.
+- Cache miss with existing output: preserve it, report the conflict, and
+  continue with the remaining documents unless `--force-overwrite` is provided.
 - `check` reports source hash drift, missing/corrupt cache, missing/modified
   outputs, stale profiles, manifest path/ownership issues, and manual additions.
 - `prune` removes only orphan cache entries and manifest-owned stale outputs.
