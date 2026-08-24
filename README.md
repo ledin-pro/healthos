@@ -120,27 +120,6 @@ uv run --no-sources --extra dev pytest
 uv build --no-sources
 ```
 
-### OCR benchmark
-
-The benchmark is configured externally; it does not contain machine-specific
-paths or a built-in model list. Start from
-`scripts/ocr-profile-benchmark.example.json`, adjust `source_dir`, tools,
-services, credentials, and `targets`, then run:
-
-```bash
-export OMLX_API_KEY=your-omlx-key
-export LITELLM_API_KEY=your-litellm-key
-python scripts/ocr-profile-benchmark.py --config path/to/ocr-profile-benchmark.json
-```
-
-Relative paths in the configuration are resolved relative to the configuration
-file. Every run stores its resolved configuration in `run-config.json`, so an
-existing run can be resumed without the original config file:
-
-```bash
-python scripts/ocr-profile-benchmark.py --resume path/to/run
-```
-
 ## License
 
 MIT
