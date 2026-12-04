@@ -1015,7 +1015,15 @@ def test_profile_change_replaces_superseded_manifest_entry(workspace, monkeypatc
     old_cache = next((cache / "responses").glob("*/*.json"))
     monkeypatch.setenv("AGENT_HEALTH_OCR_ENGINE", "easyocr")
 
+    # A profile difference alone is silent: --force-overwrite restores from the
+    # matching historical cache and must not re-key the archive under today's
+    # model.
     assert MODULE.main(["index", "--force-overwrite"]) == 0
+    assert old_cache.exists()
+    assert MODULE.main(["check"]) == 0
+
+    # Only an explicit re-recognition publishes a new profile's result.
+    assert MODULE.main(["index", "--force-ocr"]) == 0
     assert not old_cache.exists()
     manifest = yaml.safe_load((cache / "manifest.json").read_text(encoding="utf-8"))
     assert len(manifest["entries"]) == 1

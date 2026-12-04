@@ -21,7 +21,7 @@ import re
 import socket
 import sys
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlparse
@@ -30,6 +30,10 @@ from urllib.parse import urlparse
 VERSION = "0.7.6"
 OCR_OUTPUT_SCHEMA_VERSION = 3
 CACHE_RESPONSE_VERSION = 2
+# Manifest v2 adds the exact rendered frontmatter so a historical result can be
+# reproduced byte for byte without re-running OCR or borrowing today's profile.
+MANIFEST_VERSION = 2
+MANIFEST_SUPPORTED_VERSIONS = frozenset({1, 2})
 SUPPORTED_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png"}
 SUPPORTED_OCR_ENGINES = {
     "tesseract", "easyocr", "paddleocr", "paddleocr-vl-mlx", "vision"
@@ -142,6 +146,15 @@ class RecognitionResult:
 
 @dataclass(frozen=True)
 class ManifestEntry:
+    """One recognized result, published or superseded.
+
+    ``rendered_frontmatter`` stores the exact frontmatter block (including the
+    ``---`` fences) that was published for this result. It is what makes a
+    historical restore byte-faithful without borrowing the current profile.
+    Records written by manifest v1 have no stored value and fall back to the
+    frontmatter of the published Markdown.
+    """
+
     source_sha256: str
     profile_hash: str
     recognized_at: str
@@ -149,6 +162,7 @@ class ManifestEntry:
     output_path: str
     output_sha256: str
     cache_path: str
+    rendered_frontmatter: str | None = None
 
 
 @dataclass(frozen=True)
@@ -164,6 +178,9 @@ class InspectionItem:
     cache_error: str | None
     output_exists: bool
     output_modified: bool
+    # Historical provenance problems that must be reported, never silently
+    # repaired by re-running OCR with today's model.
+    provenance_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -175,6 +192,8 @@ class Inspection:
     cache_absent_from_manifest: tuple[Path, ...]
     manual_outputs: tuple[Path, ...]
     manifest_errors: tuple[str, ...]
+    # Provenance problems found while inspecting; reported, never auto-repaired.
+    provenance_errors: tuple[str, ...] = ()
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -756,6 +775,17 @@ def cache_path_for(config: Config, document: SourceDocument) -> Path:
     return config.cache / "responses" / document.sha256 / f"{config.profile_hash}.json"
 
 
+def cache_path_for_source(
+    config: Config, document: SourceDocument, profile_hash: str
+) -> Path:
+    """Cache location for a specific profile, used to stage a new result.
+
+    The published record keeps pointing at the cache entry that produced it, so
+    a re-recognition never overwrites a file another record still references.
+    """
+    return config.cache / "responses" / document.sha256 / f"{profile_hash}.json"
+
+
 def read_cached_response(path: Path) -> tuple[RecognitionResult, str]:
     try:
         cached = json.loads(path.read_text(encoding="utf-8"))
@@ -786,6 +816,12 @@ def recognize_document(
         return result, True, recognized_at
     result = run_ocr(config, document)
     recognized_at = dt.datetime.now(dt.timezone.utc).date().isoformat()
+    return result, False, recognized_at
+
+
+def write_cached_response(
+    config: Config, cache_path: Path, result: RecognitionResult, recognized_at: str
+) -> None:
     cached = {
         "version": CACHE_RESPONSE_VERSION,
         "markdown": result.markdown,
@@ -797,7 +833,6 @@ def recognize_document(
         json.dumps(cached, ensure_ascii=False, indent=2) + "\n",
         [config.cache],
     )
-    return result, False, recognized_at
 
 
 def validate_markdown(markdown: str) -> list[str]:
@@ -896,6 +931,11 @@ def build_markdown(
     issues: list[str],
     recognized_at: str,
 ) -> str:
+    """Render a document using the *current* profile.
+
+    Only new documents and explicit ``--force-ocr`` runs use this. Historical
+    restores go through :func:`compose_markdown` with recorded metadata.
+    """
     metadata = {
         "type": "medical-document",
         "source_path": document.relative,
@@ -911,8 +951,23 @@ def build_markdown(
         "status": status,
         "issues": issues,
     }
-    body = strip_leading_h1(markdown)
-    return f"{markdown_frontmatter(metadata)}\n\n{body}\n".rstrip() + "\n"
+    return compose_markdown(markdown_frontmatter(metadata), markdown)
+
+
+FRONTMATTER_PATTERN = re.compile(r"\A---\n(.*?)\n---\n", re.DOTALL)
+
+
+def split_frontmatter(text: str) -> tuple[str, str] | None:
+    """Split a rendered document into its fenced frontmatter and body."""
+    match = FRONTMATTER_PATTERN.match(text)
+    if match is None:
+        return None
+    return f"---\n{match.group(1)}\n---", text[match.end():]
+
+
+def compose_markdown(frontmatter: str, markdown: str) -> str:
+    """Join a fenced frontmatter block and an OCR body byte-faithfully."""
+    return f"{frontmatter}\n\n{strip_leading_h1(markdown)}\n".rstrip() + "\n"
 
 
 def manifest_path(config: Config) -> Path:
@@ -929,6 +984,8 @@ def manifest_entry_for(
     output_path: Path,
     output_sha256: str,
     recognized_at: str,
+    rendered_frontmatter: str | None = None,
+    cache_path: Path | None = None,
 ) -> ManifestEntry:
     return ManifestEntry(
         source_sha256=document.sha256,
@@ -937,8 +994,21 @@ def manifest_entry_for(
         source_path=str(document.path),
         output_path=str(output_path),
         output_sha256=output_sha256,
-        cache_path=str(cache_path_for(config, document)),
+        cache_path=str(cache_path or cache_path_for(config, document)),
+        rendered_frontmatter=rendered_frontmatter,
     )
+
+
+MANIFEST_V1_FIELDS = {
+    "source_sha256",
+    "profile_hash",
+    "recognized_at",
+    "source_path",
+    "output_path",
+    "output_sha256",
+    "cache_path",
+}
+MANIFEST_V2_FIELDS = MANIFEST_V1_FIELDS | {"rendered_frontmatter"}
 
 
 def load_manifest(config: Config) -> tuple[dict[str, ManifestEntry], list[str]]:
@@ -948,25 +1018,20 @@ def load_manifest(config: Config) -> tuple[dict[str, ManifestEntry], list[str]]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
         raw_entries = payload["entries"]
-        if payload.get("version") != 1 or not isinstance(raw_entries, list):
+        version = payload.get("version")
+        if version not in MANIFEST_SUPPORTED_VERSIONS or not isinstance(raw_entries, list):
             raise ValueError("unsupported manifest schema")
         entries: dict[str, ManifestEntry] = {}
         errors: list[str] = []
         for raw in raw_entries:
-            required = {
-                "source_sha256",
-                "profile_hash",
-                "recognized_at",
-                "source_path",
-                "output_path",
-                "output_sha256",
-                "cache_path",
-            }
-            if not isinstance(raw, dict) or set(raw) != required:
+            if not isinstance(raw, dict) or not MANIFEST_V1_FIELDS <= set(raw) <= MANIFEST_V2_FIELDS:
                 raise ValueError("invalid manifest entry fields")
-            if not all(isinstance(raw[field], str) for field in required):
+            if not all(isinstance(raw[name], str) for name in MANIFEST_V1_FIELDS):
                 raise ValueError("manifest entry values must be strings")
-            entry = ManifestEntry(**raw)
+            rendered = raw.get("rendered_frontmatter")
+            if rendered is not None and not isinstance(rendered, str):
+                raise ValueError("manifest entry values must be strings")
+            entry = ManifestEntry(**{**raw, "rendered_frontmatter": rendered})
             key = manifest_entry_key(entry)
             if key in entries:
                 errors.append(f"duplicate manifest entry: {entry.source_path}")
@@ -978,7 +1043,7 @@ def load_manifest(config: Config) -> tuple[dict[str, ManifestEntry], list[str]]:
 
 def write_manifest(config: Config, entries: dict[str, ManifestEntry]) -> None:
     payload = {
-        "version": 1,
+        "version": MANIFEST_VERSION,
         "entries": [
             {
                 "source_sha256": entry.source_sha256,
@@ -988,6 +1053,7 @@ def write_manifest(config: Config, entries: dict[str, ManifestEntry]) -> None:
                 "output_path": entry.output_path,
                 "output_sha256": entry.output_sha256,
                 "cache_path": entry.cache_path,
+                "rendered_frontmatter": entry.rendered_frontmatter,
             }
             for entry in sorted(
                 entries.values(),
@@ -1002,13 +1068,157 @@ def write_manifest(config: Config, entries: dict[str, ManifestEntry]) -> None:
     )
 
 
+def entry_matches_output(entry: ManifestEntry, output_path: Path) -> bool:
+    if not output_path.is_file():
+        return False
+    try:
+        return sha256_file(output_path) == entry.output_sha256
+    except OSError:
+        return False
+
+
+class Provenance:
+    """What HealthOS knows about the Markdown published for one source path.
+
+    ``entry`` is the active record: the result the tracked Markdown currently
+    represents. It is chosen from the last successfully published output, never
+    from "the most recent OCR run". ``error`` explains why no single record can
+    be trusted; callers report it instead of guessing or re-running OCR.
+    """
+
+    __slots__ = ("entry", "output_path", "error")
+
+    def __init__(
+        self,
+        entry: ManifestEntry | None,
+        output_path: Path,
+        error: str | None = None,
+    ) -> None:
+        self.entry = entry
+        self.output_path = output_path
+        self.error = error
+
+
+def resolve_provenance(
+    entries: Iterable[ManifestEntry], fallback_output: Path
+) -> Provenance:
+    candidates = list(entries)
+    if not candidates:
+        return Provenance(None, fallback_output)
+
+    groups: dict[str, list[ManifestEntry]] = {}
+    for entry in candidates:
+        groups.setdefault(entry.output_path, []).append(entry)
+
+    published: list[ManifestEntry] = []
+    for output_path, group in groups.items():
+        digest_matches = [
+            entry for entry in group if entry_matches_output(entry, Path(output_path))
+        ]
+        if len(digest_matches) == 1:
+            published.append(digest_matches[0])
+        elif len(digest_matches) > 1:
+            digests = {entry.output_sha256 for entry in digest_matches}
+            if len(digests) == 1:
+                # Identical results published twice (for example a re-render
+                # under another profile): any one reproduces the same bytes.
+                published.extend(digest_matches)
+            else:
+                return Provenance(
+                    None,
+                    Path(output_path),
+                    f"ambiguous published provenance for {output_path}: "
+                    f"{len(digest_matches)} records match the live output digest",
+                )
+        elif len(group) == 1:
+            # The tracked Markdown is missing or hand-edited, but only one
+            # record exists, so it is unambiguously the intended result.
+            published.append(group[0])
+
+    if len(published) == 1:
+        entry = published[0]
+        return Provenance(entry, Path(entry.output_path))
+    if not published:
+        return Provenance(
+            None,
+            fallback_output,
+            f"unknown published provenance for {fallback_output}: the tracked "
+            "Markdown matches no manifest record and no single record identifies it",
+        )
+    outputs = {entry.output_path for entry in published}
+    if len(outputs) > 1:
+        return Provenance(
+            None,
+            fallback_output,
+            "ambiguous published provenance: several outputs still match their "
+            "recorded digests for one source document: " + ", ".join(sorted(outputs)),
+        )
+    return Provenance(
+        None,
+        Path(published[0].output_path),
+        "ambiguous published provenance for one source document: several records "
+        "share the live output digest",
+    )
+
+
+def read_entry_rendering(
+    entry: ManifestEntry,
+) -> tuple[str | None, tuple[str, ...], str | None, str | None]:
+    """Read the body/issues/date that belong to a manifest record.
+
+    Returns ``(markdown, issues, recognized_at, cache_error)``. A missing or
+    corrupt cache is reported, never repaired by re-running OCR on the spot.
+    """
+    try:
+        result, recognized_at = read_cached_response(Path(entry.cache_path))
+    except RecognitionError as exc:
+        return None, (), None, str(exc)
+    return result.markdown, result.issues, recognized_at, None
+
+
+def recorded_frontmatter(entry: ManifestEntry, output_path: Path) -> str | None:
+    """Frontmatter published with this record, if provenance is available.
+
+    Manifest v2 stores it verbatim, so restores no longer depend on the live
+    file. A legacy v1 record falls back to the frontmatter of its published
+    output, which is the only surviving copy of that historical metadata.
+
+    Two deliberate choices for the fallback:
+
+    * The profile digest is not compared. An archive that was already re-keyed
+      keeps its original profile digests inside the Markdown, and those are
+      exactly the historical metadata a restore must reproduce.
+    * The output digest is not compared. A manual edit changes the body while
+      leaving frontmatter intact; refusing to read it would turn a routine edit
+      into "unknown provenance". The source digest still proves the file
+      belongs to this record.
+
+    Anything that cannot be tied to this record returns ``None``, so the caller
+    reports unknown provenance instead of borrowing the current profile.
+    """
+    if entry.rendered_frontmatter is not None:
+        return entry.rendered_frontmatter
+    if not output_path.is_file():
+        return None
+    try:
+        text = output_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    parts = split_frontmatter(text)
+    if parts is None:
+        return None
+    if read_frontmatter_field(output_path, "source_sha256") != entry.source_sha256:
+        return None
+    return parts[0]
+
+
 def inspect_state(config: Config, documents: list[SourceDocument]) -> Inspection:
     manifest, manifest_errors = load_manifest(config)
     current_by_path = {str(document.path): document for document in documents}
-    exact_entries = {
-        (entry.source_path, entry.source_sha256, entry.profile_hash): entry
-        for entry in manifest.values()
-    }
+    by_source_path: dict[str, list[ManifestEntry]] = {}
+    for entry in manifest.values():
+        by_source_path.setdefault(entry.source_path, []).append(entry)
+
     source_missing: list[ManifestEntry] = []
     source_changed: list[ManifestEntry] = []
     for entry in manifest.values():
@@ -1019,13 +1229,16 @@ def inspect_state(config: Config, documents: list[SourceDocument]) -> Inspection
             source_changed.append(entry)
 
     items: list[InspectionItem] = []
+    provenance_errors: list[str] = []
     expected_cache_paths: set[Path] = set()
     claimed_outputs: dict[str, str] = {}
     for document in documents:
-        cache_path = cache_path_for(config, document)
-        expected_cache_paths.add(cache_path)
-        entry = exact_entries.get((str(document.path), document.sha256, config.profile_hash))
-        output_path = Path(entry.output_path) if entry is not None else output_path_for(config, document)
+        provenance = resolve_provenance(
+            by_source_path.get(str(document.path), []),
+            output_path_for(config, document),
+        )
+        entry = provenance.entry
+        output_path = provenance.output_path
         output_key = str(output_path).casefold()
         claimed_sha = claimed_outputs.get(output_key)
         hash_length = 8
@@ -1045,32 +1258,60 @@ def inspect_state(config: Config, documents: list[SourceDocument]) -> Inspection
             output_key = str(output_path).casefold()
             claimed_sha = claimed_outputs.get(output_key)
         claimed_outputs[output_key] = document.sha256
+
+        cache_path = Path(entry.cache_path) if entry is not None else cache_path_for(
+            config, document
+        )
+        expected_cache_paths.add(cache_path)
         cached_markdown: str | None = None
         cached_issues: tuple[str, ...] = ()
         recognized_at: str | None = None
         rendered_cache: str | None = None
         cache_error: str | None = None
-        if cache_path.exists():
-            try:
-                cached_result, recognized_at = read_cached_response(cache_path)
-                cached_markdown = cached_result.markdown
-                cached_issues = cached_result.issues
-                rendered_cache = build_markdown(
-                    config,
-                    document,
-                    cached_markdown,
-                    "failed" if blocking_issues(cached_issues) else "recognized",
-                    list(cached_issues),
-                    recognized_at,
-                )
-            except RecognitionError as exc:
-                cache_error = str(exc)
+        if entry is not None:
+            cached_markdown, cached_issues, recognized_at, cache_error = (
+                read_entry_rendering(entry)
+            )
+            if cache_error is None and cached_markdown is not None:
+                frontmatter = recorded_frontmatter(entry, output_path)
+                if frontmatter is None:
+                    cache_error = (
+                        f"unknown historical metadata for {document.relative}: no "
+                        "rendered frontmatter was recorded and the published output "
+                        f"at {output_path} no longer matches its digest"
+                    )
+                else:
+                    rendered_cache = compose_markdown(frontmatter, cached_markdown)
+        else:
+            # No trusted published record for this path. A cache entry for the
+            # current profile may exist from an interrupted run; it is a
+            # pending result, so it is rendered with today's profile and still
+            # may not silently overwrite an existing file.
+            staged_path = cache_path_for(config, document)
+            if staged_path.exists():
+                try:
+                    cached_result, recognized_at = read_cached_response(staged_path)
+                    cached_markdown = cached_result.markdown
+                    cached_issues = cached_result.issues
+                    rendered_cache = build_markdown(
+                        config,
+                        document,
+                        cached_markdown,
+                        "failed" if blocking_issues(cached_issues) else "recognized",
+                        list(cached_issues),
+                        recognized_at,
+                    )
+                except RecognitionError as exc:
+                    cache_error = str(exc)
+
         output_exists = output_path.is_file()
         output_modified = bool(
             output_exists
             and rendered_cache is not None
             and output_path.read_text(encoding="utf-8", errors="replace") != rendered_cache
         )
+        if provenance.error:
+            provenance_errors.append(provenance.error)
         items.append(
             InspectionItem(
                 document=document,
@@ -1084,6 +1325,7 @@ def inspect_state(config: Config, documents: list[SourceDocument]) -> Inspection
                 cache_error=cache_error,
                 output_exists=output_exists,
                 output_modified=output_modified,
+                provenance_error=provenance.error,
             )
         )
 
@@ -1110,37 +1352,88 @@ def inspect_state(config: Config, documents: list[SourceDocument]) -> Inspection
         cache_absent_from_manifest=tuple(cache_absent_from_manifest),
         manual_outputs=manual_outputs,
         manifest_errors=tuple(manifest_errors),
+        provenance_errors=tuple(dict.fromkeys(provenance_errors)),
     )
 
 
 def planned_action(
     item: InspectionItem, force_ocr: bool, force_overwrite: bool
 ) -> str:
+    """Decide what to do from the *published* record, not the newest OCR.
+
+    Permission model:
+
+    * ``--force-overwrite`` restores from a matching historical cache; it never
+      runs OCR on its own.
+    * ``--force-ocr`` refreshes a result HealthOS still owns; it never replaces
+      Markdown a person edited, and never replaces a published result whose
+      source has since changed without ``--force-overwrite``.
+    * An unchanged, owned output is a silent skip and never triggers OCR.
+    """
+    entry = item.manifest_entry
+    owned = entry is not None and entry_matches_output(entry, item.output_path)
+    cache_hit = item.cached_markdown is not None
+
+    if item.provenance_error:
+        # Ambiguous provenance is reported, never silently re-OCR'd. An
+        # explicit OCR request (plus permission to replace the file) may
+        # publish a fresh, unambiguous result.
+        if force_ocr and (force_overwrite or not item.output_exists):
+            return "ocr"
+        return "invalid-provenance"
+
     if item.cache_error:
-        if not force_ocr:
-            return "invalid-cache"
-        output_is_owned = bool(
-            item.output_exists
-            and item.manifest_entry is not None
-            and sha256_file(item.output_path) == item.manifest_entry.output_sha256
-        )
-        if item.output_exists and not output_is_owned and not force_overwrite:
+        # The historical cache or its rendered metadata is broken. Only an
+        # explicit OCR run may repair it, and only when the published Markdown
+        # may be replaced.
+        if force_ocr and (not item.output_exists or owned or force_overwrite):
+            return "ocr"
+        return "invalid-cache"
+
+    if not item.output_exists:
+        # A missing Markdown is restored from the recorded result; OCR is never
+        # used to regenerate text that is already known.
+        return "restore-from-cache" if cache_hit else "ocr"
+
+    if entry is not None and entry.source_sha256 != item.document.sha256:
+        # The source changed after it was published. Refreshing the tracked
+        # Markdown is an explicit, two-part decision.
+        return "re-ocr" if (force_ocr and force_overwrite) else "conflict"
+
+    if item.output_modified:
+        if force_ocr and force_overwrite:
+            return "re-ocr" if cache_hit else "ocr"
+        if force_ocr:
+            return "conflict"
+        if force_overwrite:
+            return "overwrite-from-cache" if cache_hit else "skip"
+        return "conflict"
+
+    if entry is None:
+        # Nothing published for this source yet.
+        if cache_hit:
+            if item.output_modified or not item.output_exists:
+                if force_ocr and force_overwrite:
+                    return "re-ocr"
+                if force_ocr:
+                    return "conflict"
+                if force_overwrite:
+                    return "overwrite-from-cache"
+                return "conflict"
+            if force_ocr:
+                return "re-ocr"
+            if force_overwrite:
+                return "overwrite-from-cache"
+            return "skip"
+        if item.output_exists and not force_overwrite:
             return "conflict"
         return "ocr"
-    cache_hit = item.cached_markdown is not None
-    if cache_hit and item.output_exists:
-        if item.output_modified and not force_overwrite:
-            return "conflict"
-        if force_ocr:
-            return "re-ocr"
-        if force_overwrite:
-            return "overwrite-from-cache"
-        return "skip"
-    if cache_hit:
-        return "re-ocr" if force_ocr else "restore-from-cache"
-    if item.output_exists and not force_overwrite:
-        return "conflict"
-    return "ocr"
+
+    if force_ocr:
+        return "re-ocr" if cache_hit else "ocr"
+    if force_overwrite and cache_hit:
+        return "overwrite-from-cache"
+    return "skip"
 
 
 def select_single_file(
@@ -1180,6 +1473,107 @@ def print_index_stats(stats: dict[str, int], dry_run: bool) -> None:
         print(f"  {prefix}{label}: {value}")
 
 
+def staging_cache_path(
+    config: Config,
+    entries: dict[str, ManifestEntry],
+    document: SourceDocument,
+    replacing: ManifestEntry | None,
+) -> Path:
+    """Choose a cache file that no retained record depends on.
+
+    Identical source bytes share one cache directory, so two documents can
+    reference the same cache file. A new result is never written over a file
+    another retained record still points at.
+    """
+    canonical = cache_path_for_source(config, document, config.profile_hash)
+    replacing_key = manifest_entry_key(replacing) if replacing is not None else None
+    referenced = {
+        Path(entry.cache_path)
+        for key, entry in entries.items()
+        if key != replacing_key
+    }
+    if canonical not in referenced:
+        return canonical
+    index = 1
+    while True:
+        candidate = canonical.with_name(
+            f"{canonical.stem}.{index}{canonical.suffix}"
+        )
+        if candidate not in referenced:
+            return candidate
+        index += 1
+
+
+def publish_result(
+    config: Config,
+    entries: dict[str, ManifestEntry],
+    item: InspectionItem,
+    result: RecognitionResult,
+    recognized_at: str,
+) -> ManifestEntry:
+    """Publish a freshly recognized result.
+
+    The result is written to a cache path no retained record references, and
+    the manifest record only changes after both the Markdown and the cache are
+    written, so a failed OCR run can never replace the published result or
+    clobber a cache entry another record depends on.
+    """
+    status = "failed" if blocking_issues(result.issues) else "recognized"
+    frontmatter = markdown_frontmatter(
+        {
+            "type": "medical-document",
+            "source_path": item.document.relative,
+            "source_sha256": item.document.sha256,
+            "source_type": item.document.path.suffix.lower().lstrip("."),
+            "engine": config.engine,
+            "vision_model": config.vision_model,
+            "paddle_vl_model": config.paddle_vl_model,
+            "healthos_version": VERSION,
+            "profile_ignored": list(config.profile_ignored),
+            "profile_sha256": config.profile_hash,
+            "recognized_at": recognized_at,
+            "status": status,
+            "issues": list(result.issues),
+        }
+    )
+    cache_path = staging_cache_path(config, entries, item.document, item.manifest_entry)
+    rendered = compose_markdown(frontmatter, result.markdown)
+    # Cache first: if anything after this fails, the published Markdown and its
+    # manifest record are untouched and the extra cache file is inert.
+    write_cached_response(config, cache_path, result, recognized_at)
+    atomic_write(item.output_path, rendered, [config.target])
+    return manifest_entry_for(
+        config,
+        item.document,
+        item.output_path,
+        sha256_file(item.output_path),
+        recognized_at,
+        rendered_frontmatter=frontmatter,
+        cache_path=cache_path,
+    )
+
+
+def supersede_records(
+    entries: dict[str, ManifestEntry], entry: ManifestEntry
+) -> list[Path]:
+    """Drop older records for the same source path, keeping their cache files.
+
+    Superseded cache files are returned so the caller can decide (after the
+    whole run succeeds) whether they are still referenced by any retained
+    record before deleting them.
+    """
+    removable: list[Path] = []
+    for key, old in list(entries.items()):
+        if old.source_path != entry.source_path or key == manifest_entry_key(entry):
+            continue
+        old_cache = Path(old.cache_path)
+        if old_cache != Path(entry.cache_path) and old_cache not in removable:
+            removable.append(old_cache)
+        entries.pop(key, None)
+    entries[manifest_entry_key(entry)] = entry
+    return removable
+
+
 def process(
     config: Config,
     check: bool = False,
@@ -1209,7 +1603,12 @@ def process(
     for index, item in enumerate(items, 1):
         local_force_ocr = force_ocr
         local_force_overwrite = force_overwrite
-        if single_file is not None and item.cached_markdown is not None and not force_ocr and not dry_run:
+        if (
+            single_file is not None
+            and item.cached_markdown is not None
+            and not force_ocr
+            and not dry_run
+        ):
             answer = "n"
             if sys.stdin.isatty():
                 answer = input(
@@ -1231,8 +1630,15 @@ def process(
             flush=True,
         )
         if dry_run:
-            if action == "invalid-cache":
+            if action in {"invalid-cache", "invalid-provenance"}:
                 stats["failures"] += 1
+            continue
+        if action == "invalid-provenance":
+            print(
+                f"Error: {item.document.relative}: {item.provenance_error}",
+                file=sys.stderr,
+            )
+            stats["failures"] += 1
             continue
         if action == "invalid-cache":
             print(f"Error: {item.document.relative}: {item.cache_error}", file=sys.stderr)
@@ -1241,7 +1647,8 @@ def process(
         if action == "conflict":
             print(
                 f"Conflict: preserving existing output at {item.output_path}; "
-                "use --force-overwrite to replace it",
+                "use --force-overwrite (with --force-ocr for a changed source) "
+                "to replace it",
                 file=sys.stderr,
             )
             continue
@@ -1250,44 +1657,57 @@ def process(
                 result, _, recognized_at = recognize_document(
                     config, item.document, force_ocr=True
                 )
-                rendered = build_markdown(
-                    config,
-                    item.document,
-                    result.markdown,
-                    "failed" if blocking_issues(result.issues) else "recognized",
-                    list(result.issues),
-                    recognized_at,
-                )
-                atomic_write(item.output_path, rendered, [config.target])
+                if not result.markdown.strip():
+                    raise RecognitionError("ocr recognition produced empty output")
+                if blocking_issues(result.issues) and item.manifest_entry is not None:
+                    # A failed recognition never replaces the published result.
+                    # The active Markdown and its cache stay exactly as they are.
+                    raise RecognitionError(
+                        "recognition reported blocking issues; preserving the "
+                        "published result: " + ", ".join(blocking_issues(result.issues))
+                    )
+                entry = publish_result(config, entries, item, result, recognized_at)
+                superseded_cache_paths.update(supersede_records(entries, entry))
             elif action in {"restore-from-cache", "overwrite-from-cache"}:
                 if item.rendered_cache is None or item.recognized_at is None:
-                    raise RecognitionError("cache_missing")
+                    raise RecognitionError(item.cache_error or "cache_missing")
                 atomic_write(item.output_path, item.rendered_cache, [config.target])
-                recognized_at = item.recognized_at
+                if item.manifest_entry is not None:
+                    # The published result is unchanged; rewrite the file from
+                    # it and only backfill provenance a legacy record lacked.
+                    entry = item.manifest_entry
+                    if entry.rendered_frontmatter is None:
+                        parts = split_frontmatter(item.rendered_cache)
+                        if parts is not None:
+                            entry = replace(entry, rendered_frontmatter=parts[0])
+                            entries[manifest_entry_key(item.manifest_entry)] = entry
+                else:
+                    # A staged result with no published record yet becomes the
+                    # record for this source document.
+                    entry = manifest_entry_for(
+                        config,
+                        item.document,
+                        item.output_path,
+                        sha256_file(item.output_path),
+                        item.recognized_at,
+                        cache_path=item.cache_path,
+                    )
+                    superseded_cache_paths.update(supersede_records(entries, entry))
             else:
-                if item.recognized_at is None:
-                    raise RecognitionError("cache_missing")
-                recognized_at = item.recognized_at
-            entry = manifest_entry_for(
-                config,
-                item.document,
-                item.output_path,
-                sha256_file(item.output_path),
-                recognized_at,
-            )
-            superseded = [
-                (key, old)
-                for key, old in entries.items()
-                if old.source_path == entry.source_path
-                and old.source_sha256 == entry.source_sha256
-                and old.profile_hash != entry.profile_hash
-            ]
-            for key, old in superseded:
-                old_cache = Path(old.cache_path)
-                if old_cache.is_file() and old_cache != Path(entry.cache_path):
-                    superseded_cache_paths.add(old_cache)
-                entries.pop(key, None)
-            entries[manifest_entry_key(entry)] = entry
+                # A skip leaves the published record untouched. It only fills
+                # in missing rendered metadata for a legacy record so the next
+                # restore is byte-faithful even after the file is edited.
+                if (
+                    item.manifest_entry is not None
+                    and item.manifest_entry.rendered_frontmatter is None
+                    and item.rendered_cache is not None
+                ):
+                    parts = split_frontmatter(item.rendered_cache)
+                    if parts is not None:
+                        entry = replace(
+                            item.manifest_entry, rendered_frontmatter=parts[0]
+                        )
+                        entries[manifest_entry_key(item.manifest_entry)] = entry
         except Exception as exc:
             print(f"Error: {item.document.relative}: {exc}", file=sys.stderr)
             stats["failures"] += 1
@@ -1299,7 +1719,10 @@ def process(
     if not dry_run:
         write_manifest(config, entries)
         if stats["failures"] == 0:
+            retained_cache_paths = {Path(entry.cache_path) for entry in entries.values()}
             for path in superseded_cache_paths:
+                if path in retained_cache_paths:
+                    continue
                 ensure_write_path(path, [config.cache])
                 path.unlink(missing_ok=True)
     print_index_stats(stats, dry_run)
@@ -1316,16 +1739,15 @@ def run_check(config: Config, inspection: Inspection) -> int:
         or inspection.manual_outputs
     ):
         errors.append(f"manifest missing: {manifest_path(config)}")
-    current_paths = {str(item.document.path) for item in inspection.documents}
+
+    # Historical profiles are expected: the archive may have been recognized by
+    # another engine/model. A profile difference is not an error and is not
+    # reported; only provenance and byte-level integrity are checked.
     output_owners: dict[str, list[ManifestEntry]] = {}
     cache_owners: dict[str, list[ManifestEntry]] = {}
     for entry in inspection.manifest.values():
         output_owners.setdefault(entry.output_path, []).append(entry)
         cache_owners.setdefault(entry.cache_path, []).append(entry)
-        if entry.source_path in current_paths and entry.profile_hash != config.profile_hash:
-            errors.append(
-                f"profile stale: {entry.source_path}: {entry.profile_hash[:12]} -> {config.profile_hash[:12]}"
-            )
     for path, owners in output_owners.items():
         hashes = {entry.source_sha256 for entry in owners}
         if len(hashes) > 1:
@@ -1335,6 +1757,8 @@ def run_check(config: Config, inspection: Inspection) -> int:
         if len(hashes) > 1:
             errors.append(f"duplicate cache ownership: {path}")
 
+    for message in inspection.provenance_errors:
+        errors.append(message)
     for entry in inspection.source_missing:
         errors.append(f"source missing: {entry.source_path}")
     for entry in inspection.source_changed:
@@ -1345,27 +1769,30 @@ def run_check(config: Config, inspection: Inspection) -> int:
         )
     for path in inspection.cache_absent_from_manifest:
         errors.append(f"cache absent from manifest: {path}")
+
     for item in inspection.documents:
         if item.cache_error:
             errors.append(item.cache_error)
             continue
-        if item.cached_markdown is None:
-            errors.append(f"cache missing: {item.document.relative}: {item.cache_path}")
-            continue
-        if item.manifest_entry is None:
+        entry = item.manifest_entry
+        if entry is None:
             errors.append(f"manifest entry missing: {item.document.relative}")
-        else:
-            if Path(item.manifest_entry.output_path) != item.output_path:
-                errors.append(f"output path mismatch: {item.document.relative}")
-            if Path(item.manifest_entry.cache_path) != item.cache_path:
-                errors.append(f"cache path mismatch: {item.document.relative}")
+            continue
+        if Path(entry.output_path) != item.output_path:
+            errors.append(f"output path mismatch: {item.document.relative}")
+        if Path(entry.cache_path) != item.cache_path:
+            errors.append(f"cache path mismatch: {item.document.relative}")
         if not item.output_exists:
             errors.append(f"output missing: {item.document.relative}: {item.output_path}")
-        elif item.output_modified:
-            warnings.append(f"output modified: {item.document.relative}: {item.output_path}")
-        elif item.manifest_entry is not None:
-            actual_output_hash = sha256_file(item.output_path)
-            if actual_output_hash != item.manifest_entry.output_sha256:
+            continue
+        if item.output_modified:
+            # A hand-edited Markdown is preserved, never re-recognized over.
+            warnings.append(
+                f"output modified: {item.document.relative}: {item.output_path}"
+            )
+        elif item.rendered_cache is not None:
+            actual = sha256_file(item.output_path)
+            if actual != entry.output_sha256:
                 warnings.append(
                     f"output digest changed: {item.document.relative}: {item.output_path}"
                 )
@@ -1399,14 +1826,21 @@ def prune_cache(config: Config, dry_run: bool = False) -> int:
     inspection = inspect_state(config, documents)
     if inspection.manifest_errors:
         raise RecognitionError("; ".join(inspection.manifest_errors))
+
+    # Only a source that no longer exists is an orphan. A changed source keeps
+    # its published Markdown and cache until an explicit re-recognition
+    # replaces them; deleting the last published result is never a cleanup.
     orphan_entries = {
-        manifest_entry_key(entry): entry
-        for entry in (*inspection.source_missing, *inspection.source_changed)
+        manifest_entry_key(entry): entry for entry in inspection.source_missing
     }
     retained = {
-        key: entry for key, entry in inspection.manifest.items() if key not in orphan_entries
+        key: entry
+        for key, entry in inspection.manifest.items()
+        if key not in orphan_entries
     }
+    retained_cache_paths = {Path(entry.cache_path) for entry in retained.values()}
     retained_outputs = {Path(entry.output_path) for entry in retained.values()}
+
     stale_outputs: list[Path] = []
     preserved_outputs: list[Path] = []
     for entry in orphan_entries.values():
@@ -1424,19 +1858,45 @@ def prune_cache(config: Config, dry_run: bool = False) -> int:
             preserved_outputs.append(path)
     stale_outputs.sort()
     preserved_outputs.sort()
-    orphan_cache_paths = sorted(
-        {
-            Path(entry.cache_path)
-            for entry in orphan_entries.values()
-            if Path(entry.cache_path).is_file()
-        }
-        | set(inspection.cache_absent_from_manifest)
-    )
+
+    # A cache file shared with any retained record is never removed, even when
+    # an orphan record also points at it.
+    orphan_cache_paths: list[Path] = []
+    shared_cache_paths: list[Path] = []
+    for entry in orphan_entries.values():
+        cache_path = Path(entry.cache_path)
+        if not cache_path.is_file():
+            continue
+        if cache_path in retained_cache_paths:
+            if cache_path not in shared_cache_paths:
+                shared_cache_paths.append(cache_path)
+        elif cache_path not in orphan_cache_paths:
+            orphan_cache_paths.append(cache_path)
+    for path in inspection.cache_absent_from_manifest:
+        if path not in orphan_cache_paths and path not in retained_cache_paths:
+            orphan_cache_paths.append(path)
+    orphan_cache_paths.sort()
+    shared_cache_paths.sort()
+
+    # Ambiguous or broken provenance is reported and preserved; prune never
+    # repairs it by deleting evidence.
+    protected_paths: set[Path] = set()
+    for message in inspection.provenance_errors:
+        print(f"Provenance: preserving {message}")
+    for item in inspection.documents:
+        if item.cache_error:
+            print(
+                f"Broken cache preserved: {item.document.relative}: {item.cache_error}"
+            )
+            protected_paths.add(item.cache_path)
+    orphan_cache_paths = [path for path in orphan_cache_paths if path not in protected_paths]
 
     heading = "Prune report (dry-run):" if dry_run else "Prune complete:"
     print(heading)
     for path in orphan_cache_paths:
         print(f"  {'would delete' if dry_run else 'deleting'} cache: {path}")
+    for path in shared_cache_paths:
+        print(f"  preserving shared cache: {path}")
     for path in stale_outputs:
         print(f"  {'would delete' if dry_run else 'deleting'} output: {path}")
     for path in inspection.manual_outputs:

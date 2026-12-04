@@ -184,8 +184,33 @@ healthos index --quiet
 ```
 
 `--force-ocr` refreshes cached recognition only when output can be replaced
-safely. `--force-overwrite` permits replacing an existing output. Use both to
-re-recognize a file whose Markdown was manually changed.
+safely. `--force-overwrite` permits replacing an existing output and, on its
+own, only restores from a matching cache — it never runs OCR. Use both to
+re-recognize a file whose source changed or whose Markdown was manually
+changed.
+
+## Historical Provenance
+
+The tracked Markdown is the authoritative result. The active record for a
+source document is the one whose digest matches the published Markdown, not the
+most recent OCR run. Restoring a missing Markdown reproduces its recorded
+historical frontmatter (engine, model, profile digest) byte for byte without
+running OCR and without adopting the currently configured model.
+
+A configured engine or model that differs from the archive's historical profile
+is silent: it applies to new documents and to explicit `--force-ocr` runs, and
+does not invalidate existing results or fail `check`.
+
+When a source document was re-recognized under a new profile, the archive may
+already be re-keyed: the manifest points at the new cache entry while the
+Markdown still carries the original profile digest. That is expected. Restores
+read the published frontmatter in place; do not rewrite Markdown to match a
+manifest.
+
+Unknown, ambiguous, or broken historical provenance is reported and preserved.
+Do not repair it by deleting cache files, rewriting frontmatter, or re-running
+OCR with the current model. A failed recognition, including one reporting
+blocking issues, never replaces the published Markdown.
 
 Process one source and ask whether cached OCR should be refreshed:
 
@@ -310,19 +335,27 @@ treated as manual additions and are never removed by `prune`.
 
 - Missing or invalid environment: stop before processing.
 - Changed source during processing: fail after reporting source-manifest drift.
-- `ocr.recognize()` failure (`OcrError` or otherwise) or empty output: print
-  the error to stderr, skip that document, and continue with the remaining
-  documents. Successful documents and their manifest entries are preserved;
-  the command returns non-zero when any document failed.
-- Invalid cache entries: report the document-specific error, skip the document,
-  and continue; the command returns non-zero.
+- `ocr.recognize()` failure (`OcrError` or otherwise), empty output, or blocking
+  issues: print the error to stderr, keep the published Markdown and the cache
+  record it depends on unchanged, skip that document, and continue with the
+  remaining documents. The command returns non-zero when any document failed.
+- Invalid, missing, or corrupt historical cache entries: report the
+  document-specific error, preserve the published Markdown, skip the document,
+  and continue; the command returns non-zero. Never repair these implicitly.
+- Unknown or ambiguous provenance: report it and preserve both the Markdown and
+  every candidate cache record. Only an explicit `--force-ocr` plus permission
+  to replace the file may publish a fresh result.
 - Cache hit: skip OCR and preserve existing output. If output differs from the
   cached rendering, report conflict and preserve the user-edited file.
 - Cache miss with existing output: preserve it, report the conflict, and
   continue with the remaining documents unless `--force-overwrite` is provided.
-- `check` reports source hash drift, missing/corrupt cache, missing/modified
-  outputs, stale profiles, manifest path/ownership issues, and manual additions.
-- `prune` removes only orphan cache entries and manifest-owned stale outputs.
+- `check` reports source hash drift, missing/corrupt historical cache,
+  missing/modified outputs, unknown/ambiguous provenance, manifest
+  path/ownership issues, and manual additions. A configured profile that differs
+  from the archive's history is not a finding.
+- `prune` removes only orphan cache entries and manifest-owned stale outputs. It
+  keeps any cache file still referenced by a retained record, keeps the last
+  published result of a changed source, and never deletes broken-cache evidence.
 - Unknown medical content: transcribe it; do not interpret it.
 
 ## Verification

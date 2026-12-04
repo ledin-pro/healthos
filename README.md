@@ -63,8 +63,31 @@ Shared preflight also verifies that configured loopback port is reachable.
 - Replace `healthos index --check` with `healthos check`.
 - Normal cache hits no longer overwrite existing output files.
 - Use `--force-ocr` to refresh OCR and `--force-overwrite` to permit replacing
-  an existing output. Both are required to re-OCR a manually changed output.
+  an existing output. Both are required to re-OCR a file whose source changed or
+  whose Markdown was manually edited.
 - HealthOS writes `<cache>/manifest.json` to track generated outputs safely.
+
+### Historical archives
+
+A tracked Markdown file is the authoritative result. The active record for a
+source document is the one whose digest matches the published Markdown, never
+"the most recent OCR run". Restoring a missing Markdown reproduces the recorded
+historical frontmatter (engine, model, profile digest) byte for byte and does
+not run OCR or adopt the currently configured model.
+
+Consequences:
+
+- A configured engine/model different from the archive's historical profile is
+  silent. It affects only new documents and explicit `--force-ocr` runs; it does
+  not invalidate existing results or make `check` fail.
+- `--force-overwrite` alone restores from a matching cache and never runs OCR.
+- Replacing the Markdown after its source changed, or after a manual edit,
+  requires both `--force-ocr --force-overwrite`.
+- A failed recognition, including one reporting blocking issues, never replaces
+  the published Markdown or the cache record it depends on.
+- A corrupt or missing historical cache, or unknown/ambiguous provenance, is
+  reported and preserved. HealthOS does not silently re-recognize it.
+
 
 ## Run
 
@@ -96,9 +119,13 @@ Cache hits with existing matching output are skipped. Changed output is treated
 as a user edit and preserved. `--force-ocr` alone does not overwrite it;
 `--force-overwrite` is explicit permission to replace existing output.
 
-The cache profile hashes OCR-affecting settings. `healthos_version` remains in
-profile metadata but is ignored by default. Override the ignored fields with
-`AGENT_HEALTH_CACHE_IGNORE_PROFILE` or `--ignore-profile`.
+The cache profile still hashes OCR-affecting settings, including the engine and
+model, so a new recognition never collides with a historical one. The profile
+is not compared against already-published history: a different configured model
+is silent and only applies to new or explicitly re-recognized documents.
+`healthos_version` remains in profile metadata but is ignored by default.
+Override the ignored fields with `AGENT_HEALTH_CACHE_IGNORE_PROFILE` or
+`--ignore-profile`.
 
 HealthOS always imports the installed `pro-ledin-ocr` package.
 
