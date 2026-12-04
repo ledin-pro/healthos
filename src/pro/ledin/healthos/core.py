@@ -27,7 +27,7 @@ from typing import Any, Iterable
 from urllib.parse import urlparse
 
 
-VERSION = "0.7.6"
+VERSION = "0.7.7"
 OCR_OUTPUT_SCHEMA_VERSION = 3
 CACHE_RESPONSE_VERSION = 2
 # Manifest v2 adds the exact rendered frontmatter so a historical result can be
